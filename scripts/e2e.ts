@@ -10,7 +10,8 @@
  * proposes for OpenCode's Anthropic and Google models and the Switch mode over the plugin's RPC
  * (as the TUI would), runs one prompt on each provider with `opencode run`, and checks that
  * PNYX was asked with those models and their prices, each request moved inside its provider
- * (Opus to Haiku 4.5, Gemini 3.1 Pro to Gemini 3 Flash), and each trace got its usage.
+ * (Opus to Haiku 4.5, Gemini 3.1 Pro to Gemini 3 Flash), and each trace got its usage. A last
+ * prompt has Haiku 4.5 fail with a 429 asking to wait 30 s: the retry goes back to Opus at once.
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -31,10 +32,14 @@ mkdirSync(PROJECT, { recursive: true })
 
 const gateway = startGateway({ relay: recommends('claude-haiku-4.5', 'trace-e2e') })
 const anthropicLog = join(WORK, 'anthropic.log')
-const anthropic = Bun.spawn(['node', join(ROOT, 'scripts/fake-anthropic.mjs'), String(ANTHROPIC_PORT), anthropicLog], {
-  stdout: 'ignore',
-  stderr: 'inherit',
-})
+const failing = join(WORK, 'failing-model')
+const anthropic = Bun.spawn(
+  ['node', join(ROOT, 'scripts/fake-anthropic.mjs'), String(ANTHROPIC_PORT), anthropicLog, failing],
+  {
+    stdout: 'ignore',
+    stderr: 'inherit',
+  },
+)
 const geminiLog = join(WORK, 'gemini.log')
 const gemini = Bun.spawn(['node', join(ROOT, 'scripts/fake-gemini.mjs'), String(GEMINI_PORT), geminiLog], {
   stdout: 'ignore',
@@ -175,6 +180,29 @@ try {
   const geminiUsage = gateway.received.find(one => one.path === '/traces/trace-gemini/update-usage')
   const geminiBody = JSON.parse(geminiUsage?.body ?? '{}')
   check('the Gemini trace got its usage', geminiBody.status_code === 200 && geminiBody.completion_tokens === 7)
+
+  gateway.routes.relay = recommends('claude-haiku-4.5', 'trace-failing')
+  writeFileSync(failing, 'claude-haiku-4-5')
+  const before = readFileSync(anthropicLog, 'utf8').trim().split('\n').length
+  const retryStarted = Date.now()
+  const fromRetry = await opencode('run', '--auto', 'What colour is a ripe cherry?')
+  const retrySeconds = (Date.now() - retryStarted) / 1000
+  await Bun.sleep(1000)
+  const tried = readFileSync(anthropicLog, 'utf8')
+    .trim()
+    .split('\n')
+    .slice(before)
+    .map(line => JSON.parse(line))
+    .filter(one => one.tools?.length > 0)
+    .map(one => one.model)
+  check('a 429 on Haiku 4.5 is retried on Opus', tried.join(',') === 'claude-haiku-4-5,claude-opus-5-5')
+  check(`the retry did not wait the provider's 30 s (${retrySeconds.toFixed(1)} s)`, retrySeconds < 20)
+  check('the retried answer came from Opus', fromRetry.includes('fake answer from claude-opus-5-5'))
+  const retrySession = gateway.received.filter(one => one.path === '/relay/text-generation/v1/messages').at(-1)
+  const retryStatus = (
+    await rpc('command', { sessionID: retrySession?.headers['x-claude-code-session-id'] ?? '', args: '' })
+  ).text as string
+  check('/pnyx says it went back', /Last: .*Haiku.* failed \(rate limit\) · back to .*Opus/.test(retryStatus))
 } finally {
   await opencode('service', 'stop')
   anthropic.kill()

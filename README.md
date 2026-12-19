@@ -227,6 +227,18 @@ exact charge.
 - `/pnyx off project`: this OpenCode project sends nothing, in this and every later
   session. `/pnyx on project` undoes it.
 
+### When the recommended model fails
+
+If the plugin switched a prompt to PNYX's model and that model's provider fails the request
+(a rate limit, an overloaded server: an error OpenCode retries), the retry goes back to the
+model you had, at once, and the rest of the prompt stays there: "Gemini 3 Flash failed
+(rate limit) · back to Gemini 3.1 Pro". The failed model's limit is not yours, so the retry
+does not wait, and PNYX is not offered the failed model again until its provider's wait is
+over. An error OpenCode does not retry, such as a conversation too long for the model, ends
+the prompt as it would without the plugin. When your own model fails, OpenCode retries it as it decided; if it waits a
+minute or more, the band says so: "Gemini 3.1 Pro failed (rate limit) · OpenCode retries
+in 9 h".
+
 ### When PNYX cannot answer
 
 - **Late:** the first request of a prompt waits at most 6 seconds, then goes on unchanged.

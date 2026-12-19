@@ -332,6 +332,49 @@ describe('what each mode does with a recommendation', () => {
     )
   })
 
+  test("a switched request the provider fails goes back to the user's model at once, for the rest of the prompt", async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-haiku-5-5')
+
+    const failed = { providerID: 'anthropic', id: 'claude-haiku-5-5' }
+    const wait = { retry: true, delay: 30_000 } as const
+    const error = { type: 'provider.rate-limit', message: 'Rate limit exceeded', retryAfterMs: 30_000 }
+    // Haiku's limit is not Opus's: the retry need not wait.
+    expect(fake.core.retry('ses_main', failed, error, wait)).toEqual({ retry: true, delay: 0 })
+    expect(fake.last()).toBe('Haiku failed (rate limit) · back to Opus')
+    // OpenCode retries with the model the mod gave it; the retry and the prompt's later requests go back.
+    expect((await resolveOn(fake, { first: false, model: 'claude-haiku-5-5' })).id).toBe('claude-opus-5-5')
+    expect((await resolveOn(fake, { first: false })).id).toBe('claude-opus-5-5')
+    // The user's model failing too is OpenCode's to retry, as it decided.
+    expect(fake.core.retry('ses_main', { providerID: 'anthropic', id: 'claude-opus-5-5' }, error, wait)).toEqual(wait)
+    // Until its limit is over, Haiku is not declared, so PNYX picks among the others.
+    await resolveOn(fake)
+    expect(fake.relays().at(-1)!.headers['pnyx-supplier-allow']).toBe([TAG.opus, TAG.fable, TAG.sonnet].join(','))
+    await fake.clock.advance(30_000)
+    expect((await resolveOn(fake)).id).toBe('claude-haiku-5-5')
+    expect(fake.relays().at(-1)!.headers['pnyx-supplier-allow']).toContain(TAG.haiku)
+  })
+
+  test("a failing request on the user's own model is left to OpenCode, with a notice when the wait is long", async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends(TAG.opus)
+    await resolveOn(fake)
+    const opus = { providerID: 'anthropic', id: 'claude-opus-5-5' }
+    const error = { type: 'provider.rate-limit' }
+    expect(fake.core.retry('ses_main', opus, error, { retry: true, delay: 5_000 })).toEqual({
+      retry: true,
+      delay: 5_000,
+    })
+    expect(fake.last()).toBe('Confirms Opus')
+    const hours = { retry: true, delay: 33_318_000 } as const
+    expect(fake.core.retry('ses_main', opus, error, hours)).toEqual(hours)
+    expect(fake.last()).toBe('Opus failed (rate limit) · OpenCode retries in 9 h')
+    expect(fake.core.retry('ses_main', opus, error, { retry: true, delay: 90_000 })).toBeTruthy()
+    expect(fake.last()).toBe('Opus failed (rate limit) · OpenCode retries in 2 min')
+    expect((await resolveOn(fake, { first: false })).id).toBe('claude-opus-5-5')
+  })
+
   test('of several models that stand for the recommended one, the one in use is confirmed, else its namesake runs', async () => {
     const flash = google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)
     const map = { 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') }

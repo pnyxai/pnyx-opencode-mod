@@ -263,6 +263,23 @@ dialog and the server keeps the model ("ignored"). If no TUI says `seen` within 
 model of the last session used anywhere (**read**, `model.ts:360-381`), so changing the
 session's model would change the default too.
 
+**When the switched model fails.** Before OpenCode retries a request its provider failed,
+it runs the `retry` hook with the failed model, the error and its decision
+(`{retry: true, delay}`), which the hook may change; then it calls `resolve` again with the
+model the mod gave the request, not the user's (both **tested** with a probe plugin and a
+429 from a fake provider). When the failed model was the mod's move for this prompt, the
+mod answers `delay: 0` and the retry and the prompt's later requests go to the user's model
+("Haiku failed (rate limit) · back to Opus"): the failed model's limit is not the user's
+model's. Until the wait the provider asked for is over (`error.retryAfterMs`, else the
+decision's delay), the failed model is not declared, so PNYX picks among the others
+(unit-tested). OpenCode runs the hook only for a prompt's own requests: a 429 on a title
+request, and a 400 "prompt is too long" OpenCode does not retry, never reached it
+(**tested** with a probe plugin); such an error on the switched model ends the prompt. A
+failure of the user's own model keeps OpenCode's decision; a delay of a minute
+or more is shown ("OpenCode retries in 9 h", as a free-tier Gemini key's 429 on Gemini 3.1
+Pro asked, **tested**). Unit-tested, and in `bun run e2e` (a 429 asking for 30 s is retried
+on Opus in under a second).
+
 ### 3.7 Refusals: 401 and 402
 
 A refusal interrupts nobody. The band shows PNYX's reason with the portal,
@@ -427,6 +444,8 @@ any answer or error before it is read.
 - **Large conversations.** A request over 4 MiB is not relayed.
 - **Remote mode moves a local pick one request late**, and never to another provider
   (3.11).
+- **An error OpenCode does not retry** on the model the plugin switched to (a conversation
+  too long for it) ends the prompt: OpenCode runs no hook the plugin could answer (3.6).
 - **Remote mode and formats.** Only Anthropic Messages, OpenAI Chat Completions and OpenAI
   Responses go to PNYX; a WebSocket transport was not checked.
 - **No Desktop UI.** OpenCode Desktop gets the server part only: relays, traces,

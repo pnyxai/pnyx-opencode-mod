@@ -49,6 +49,8 @@ export type Storage = {
 
 /** A model as OpenCode names it for one request. */
 export type ModelRef = { providerID: string; id: string; variant?: string }
+/** OpenCode's retry decision, as its `retry` hook gives it. */
+export type RetryDecision = { retry: false } | { retry: true; delay: number }
 
 /** What the server part asks OpenCode for; `index.ts` builds it from the plugin context, tests from fakes. */
 export type Host = {
@@ -315,6 +317,9 @@ export function createCore(host: Host, token: string, configured: Configured = {
   /** The first start offers a map until the user saves one or leaves it for now. */
   let offering = false
 
+  /** When each model a switch moved to and its provider then failed, by `provider/model`, may be declared again. */
+  const failedUntil = new Map<string, number>()
+
   /** OpenCode's models; when it fails to list them, the last list read. */
   async function readLocals(): Promise<readonly LocalModel[]> {
     try {
@@ -478,10 +483,15 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
   /**
    * Each model OpenCode offers with its PNYX model, ordered as a request on `model` would choose
-   * among them, so that PNYX gets the prices of the model a switch would run.
+   * among them, so that PNYX gets the prices of the model a switch would run. A model a switch
+   * moved to and its provider failed waits out its retry time, unless it is the model in use.
    */
   async function rowsFor(model: ModelRef): Promise<Row[]> {
-    return localRows(await readLocals(), shared.models, options, shared.saved).sort(byChoice(model))
+    const isWaiting = (row: Row) =>
+      (failedUntil.get(keyOf(row)) ?? -Infinity) > clock.now() && keyOf(row) !== keyOf(model)
+    return localRows(await readLocals(), shared.models, options, shared.saved)
+      .filter(row => !isWaiting(row))
+      .sort(byChoice(model))
   }
 
   /**
@@ -718,6 +728,47 @@ export function createCore(host: Host, token: string, configured: Configured = {
   function step(sessionID: string, first: boolean): void {
     const state = sessionOf(sessionID)
     if (first) state.prompt++
+  }
+
+  /**
+   * OpenCode's `retry` hook, before it retries a request its provider failed; OpenCode then calls
+   * `resolve` again with the model the mod gave it (tested). When that model was the mod's move,
+   * the retry and the prompt's later requests go back to the user's model, at once: the failed
+   * model's limit is not the user's model's; the failed model is not declared again until its
+   * retry time is over. A failure of the user's own model keeps OpenCode's decision, and a wait
+   * of a minute or more is shown. OpenCode calls the hook only for a prompt's own requests, and
+   * not for an error it does not retry (run).
+   */
+  function retry(
+    sessionID: string,
+    failed: ModelRef,
+    error: { type?: string; retryAfterMs?: number },
+    decision: RetryDecision,
+  ): RetryDecision {
+    const state = sessionOf(sessionID)
+    const nameOf = (id: string) => locals.find(one => one.providerID === failed.providerID && one.id === id)?.name ?? id
+    const reason = (error.type ?? 'error').replace(/^provider\./, '').replaceAll('-', ' ')
+    const isMove = state.decided?.prompt === state.prompt && state.moved && failed.id === state.moved.to
+    if (isMove && state.decided && state.moved && decision.retry) {
+      failedUntil.set(keyOf(failed), clock.now() + Math.max(error.retryAfterMs ?? 0, decision.delay))
+      state.decided = { ...state.decided, model: state.moved.from }
+      decided(sessionID, {
+        text: `${nameOf(failed.id)} failed (${reason}) · back to ${nameOf(state.moved.from)}`,
+        seconds: null,
+      })
+      return { retry: true, delay: 0 }
+    }
+    if (decision.retry && decision.delay >= 60_000) {
+      const wait =
+        decision.delay >= 3_600_000
+          ? `${Math.round(decision.delay / 3_600_000)} h`
+          : `${Math.round(decision.delay / 60_000)} min`
+      decided(sessionID, {
+        text: `${nameOf(failed.id)} failed (${reason}) · OpenCode retries in ${wait}`,
+        seconds: null,
+      })
+    }
+    return decision
   }
 
   /** `session.step.started`: the request the last relay of its session was made for. */
@@ -1109,6 +1160,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     request,
     step,
     stepStarted,
+    retry,
     firstToken,
     stepEnded,
     sessionCreated,

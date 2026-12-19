@@ -18,6 +18,9 @@
   model, in place of Claude's list prices.
 - `models` option: the PNYX model and prices of each local model, by `provider/model`, in
   both modes.
+- When the model the plugin switched to fails (a rate limit, an overloaded server), the
+  retry goes back to your model at once, and that model is not declared again until its
+  provider's wait is over; a long wait on your own model is shown.
 - The end-to-end runs also drive OpenCode with a fake Gemini API, in both modes.
 
 ## 0.1.0

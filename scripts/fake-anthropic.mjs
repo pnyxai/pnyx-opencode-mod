@@ -1,8 +1,10 @@
-// A fake Anthropic Messages API on localhost: streams a short answer, logs each request.
+// A fake Anthropic Messages API on localhost: streams a short answer, logs each request. When the
+// optional control file names a model, requests for it get a 429 with retry-after: 30.
 import http from 'node:http'
 import fs from 'node:fs'
 const log = process.argv[3] ?? '/tmp/fake-anthropic.log'
 const port = Number(process.argv[2] ?? 0)
+const control = process.argv[4]
 const server = http.createServer((req, res) => {
   let body = ''
   req.on('data', c => (body += c))
@@ -27,6 +29,10 @@ const server = http.createServer((req, res) => {
       return res.end('{}')
     }
     const model = parsed.model ?? 'x'
+    if (control && fs.existsSync(control) && fs.readFileSync(control, 'utf8').trim() === model) {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' })
+      return res.end('{"type":"error","error":{"type":"rate_limit_error","message":"fake rate limit"}}')
+    }
     const ev = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
     const text = `fake answer from ${model}`
     const last = parsed.messages?.at(-1)

@@ -131,6 +131,14 @@ export default Plugin.define({
     emit = ({ type, ...data }) => void rpc.events.emit(type as never, data as never).catch(() => {})
 
     await ctx.session.hook('experimental.step', event => core.step(event.sessionID, event.first))
+    await ctx.session.hook('retry', event => {
+      event.decision = core.retry(
+        event.sessionID,
+        event.model,
+        event.error as { type?: string; retryAfterMs?: number },
+        event.decision,
+      )
+    })
     await ctx.session.hook('experimental.model.resolve', async event => {
       const model = await core.resolve({ sessionID: event.sessionID, kind: event.kind, model: event.model })
       if (model.id !== event.model.id) event.model = { ...event.model, id: model.id as never }
