@@ -296,8 +296,8 @@ OPENCODE_BIN=/path/to/opencode bun run e2e:remote
 ```
 
 `bun test` needs no network and no token: PNYX is a local stub (`test/gateway-stub.ts`).
-`bun run e2e` and `bun run e2e:remote` start a real OpenCode with a fake Anthropic API and
-the stub, in a throwaway `HOME`, and spend nothing.
+`bun run e2e` and `bun run e2e:remote` start a real OpenCode with fake Anthropic and Gemini
+APIs and the stub, in a throwaway `HOME`, and spend nothing.
 
 How it is built and why: [`SPEC.md`](SPEC.md). How to work on it: [`CLAUDE.md`](CLAUDE.md).
 Changes: [`CHANGELOG.md`](CHANGELOG.md). To report a

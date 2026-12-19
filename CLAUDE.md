@@ -52,8 +52,8 @@ OPENCODE_BIN=/path/to/opencode bun run e2e:remote
 
 1. `bun test` and `bun run typecheck` after every change.
 2. `bun run e2e` and `bun run e2e:remote` before a release, and after any change to the
-   hooks or the events: they run the real OpenCode 2.6.4 service with a fake provider and
-   the stub.
+   hooks or the events: they run the real OpenCode 2.6.4 service with fake Anthropic and
+   Gemini providers and the stub.
 3. For the TUI, run OpenCode in a terminal with the plugin in `plugins` (the folder
    path); saving a file reloads the plugin. A change to the band, a dialog or `/pnyx` is
    done when it works in a real TUI, not only when the unit tests pass.

@@ -18,6 +18,7 @@
   model, in place of Claude's list prices.
 - `models` option: the PNYX model and prices of each local model, by `provider/model`, in
   both modes.
+- The end-to-end runs also drive OpenCode with a fake Gemini API, in both modes.
 
 ## 0.1.0
 

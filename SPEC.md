@@ -400,13 +400,17 @@ any answer or error before it is read.
   `127.0.0.1`. Tests use a fake token and check it never reaches the band, a notice, the
   status or a log.
 - `bun run typecheck` checks the code against `@opencode/plugin@2.6.4`'s types.
-- `bun run e2e` (`scripts/e2e.ts`) runs a real OpenCode service with the plugin, a fake
-  Anthropic API and the gateway stub, in a throwaway `HOME`. It is not part of `bun test`
-  because it needs the OpenCode binary.
+- `bun run e2e` (`scripts/e2e.ts`) runs a real OpenCode service with the plugin, fake
+  Anthropic and Gemini APIs and the gateway stub, in a throwaway `HOME`: one prompt on each
+  provider, each moved inside its provider (Opus to Haiku 4.5, Gemini 3.1 Pro to Gemini 3
+  Flash). OpenCode 2.6.4 calls Gemini models through Google's Interactions API
+  (`POST /v1beta/interactions`, **tested**), so that is what `fake-gemini.mjs` answers. It is
+  not part of `bun test` because it needs the OpenCode binary.
 - `bun run e2e:remote` (`scripts/e2e-remote.ts`) does the same with `remote: true`, in
-  three prompts: a remote text answer (no local call), a remote tool call that OpenCode
-  runs before the remote model's answer, and a local pick in `switch` that moves the
-  prompt's next request to Haiku. It checks the provider key never reached the stub.
+  four prompts: a remote text answer (no local call), a remote tool call that OpenCode
+  runs before the remote model's answer, a local pick in `switch` that moves the prompt's
+  next request to Haiku 4.5, and a prompt on Gemini, whose format PNYX does not take, that
+  goes to Google unchanged. It checks the provider key never reached the stub.
 - The TUI was run by hand in `tmux` against the same setup.
 - No CI or release workflow yet.
 

@@ -2,3 +2,4 @@ node_modules/
 *.log
 .e2e/
 .e2e-remote/
+.local/

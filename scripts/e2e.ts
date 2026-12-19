@@ -1,14 +1,16 @@
 /**
  * End to end against a real OpenCode, with nothing real behind it: a fake Anthropic API
- * (`fake-anthropic.mjs`) and the PNYX gateway stub, both on 127.0.0.1, a made-up provider
- * key and a made-up PNYX token, and a throwaway HOME. Spends nothing, sends nothing out.
+ * (`fake-anthropic.mjs`), a fake Gemini API (`fake-gemini.mjs`) and the PNYX gateway stub, all
+ * on 127.0.0.1, made-up provider keys and PNYX token, and a throwaway HOME. Spends nothing,
+ * sends nothing out.
  *
  *   OPENCODE_BIN=/path/to/opencode bun run scripts/e2e.ts
  *
  * It starts OpenCode's background service in the throwaway HOME, saves the map PNYX
- * proposes and the Switch mode over the plugin's RPC (as the TUI would), runs one prompt
- * with `opencode run`, and checks that PNYX was asked, the request moved to Haiku, and the
- * trace got its usage.
+ * proposes for OpenCode's Anthropic and Google models and the Switch mode over the plugin's RPC
+ * (as the TUI would), runs one prompt on each provider with `opencode run`, and checks that
+ * PNYX was asked with those models and their prices, each request moved inside its provider
+ * (Opus to Haiku 4.5, Gemini 3.1 Pro to Gemini 3 Flash), and each trace got its usage.
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -21,6 +23,7 @@ const HOME = join(WORK, 'home')
 const PROJECT = join(WORK, 'project')
 const OPENCODE = process.env.OPENCODE_BIN ?? 'opencode'
 const ANTHROPIC_PORT = 47_112
+const GEMINI_PORT = 47_114
 
 rmSync(WORK, { recursive: true, force: true })
 mkdirSync(HOME, { recursive: true })
@@ -29,6 +32,11 @@ mkdirSync(PROJECT, { recursive: true })
 const gateway = startGateway({ relay: recommends('claude-haiku-4.5', 'trace-e2e') })
 const anthropicLog = join(WORK, 'anthropic.log')
 const anthropic = Bun.spawn(['node', join(ROOT, 'scripts/fake-anthropic.mjs'), String(ANTHROPIC_PORT), anthropicLog], {
+  stdout: 'ignore',
+  stderr: 'inherit',
+})
+const geminiLog = join(WORK, 'gemini.log')
+const gemini = Bun.spawn(['node', join(ROOT, 'scripts/fake-gemini.mjs'), String(GEMINI_PORT), geminiLog], {
   stdout: 'ignore',
   stderr: 'inherit',
 })
@@ -42,6 +50,7 @@ writeFileSync(
       model: 'anthropic/claude-opus-5-5',
       providers: {
         anthropic: { settings: { apiKey: 'fake-key-not-real', baseURL: `http://127.0.0.1:${ANTHROPIC_PORT}/v1` } },
+        google: { settings: { apiKey: 'fake-key-not-real', baseURL: `http://127.0.0.1:${GEMINI_PORT}/v1beta` } },
       },
       plugins: [{ package: ROOT, options: { token: '{env:PNYX_TOKEN}', url: gateway.url } }],
     },
@@ -90,27 +99,38 @@ try {
   await opencode('service', 'start')
 
   let state = await rpc('state', { sessionID: '' })
-  for (let i = 0; !state.proposal && i < 20; i++) {
+  // OpenCode lists the providers' models a moment after the plugin loads: the map on offer follows.
+  const isListed = () =>
+    state.proposal?.['anthropic/claude-haiku-4-5'] && state.proposal?.['google/gemini-3-flash-preview']
+  for (let i = 0; !isListed() && i < 20; i++) {
     await Bun.sleep(500)
     state = await rpc('state', { sessionID: '' })
   }
-  check('PNYX proposes a map on the first start', state.proposal?.haiku?.model_name === 'anthropic/claude-haiku-4.5')
+  check(
+    "PNYX proposes a map of OpenCode's models on the first start",
+    state.proposal?.['anthropic/claude-haiku-4-5']?.model_name === 'anthropic/claude-haiku-4.5' &&
+      state.proposal?.['google/gemini-3-flash-preview']?.model_name === 'google/gemini-3-flash-preview',
+  )
   check('the map is saved', (await rpc('saveMap', { map: state.proposal })).error === null)
   await rpc('setMode', { mode: 'switch' })
 
   const answer = await opencode('run', '--auto', 'What colour is a ripe banana?')
   await Bun.sleep(1000)
-  check('the answer came from Haiku', answer.includes('fake answer from claude-haiku-5-5'))
+  check('the answer came from Haiku 4.5', answer.includes('fake answer from claude-haiku-4-5'))
 
   const requests = readFileSync(anthropicLog, 'utf8')
     .trim()
     .split('\n')
     .map(line => JSON.parse(line))
   const agent = requests.filter(one => one.tools?.length > 0)
-  check('the agent request went to Haiku', agent.length === 1 && agent[0].model === 'claude-haiku-5-5')
+  check('the agent request went to Haiku 4.5', agent.length === 1 && agent[0].model === 'claude-haiku-4-5')
 
   const relays = gateway.received.filter(one => one.path === '/relay/text-generation/v1/messages')
   check('one relay for one request', relays.length === 1)
+  check(
+    "the relay declared OpenCode's models at OpenCode's prices",
+    /(^|,)claude-haiku-4\.5;200000;[\d.]+;[\d.]+/.test(relays[0]?.headers['pnyx-local-suppliers'] ?? ''),
+  )
   check(
     'the relay carried the prompt',
     JSON.parse(relays[0]?.body ?? '{}').messages?.[0]?.content === 'What colour is a ripe banana?',
@@ -125,11 +145,40 @@ try {
 
   const sessionID = relays[0]?.headers['x-claude-code-session-id'] ?? ''
   const status = (await rpc('command', { sessionID, args: '' })).text as string
-  check('/pnyx says it switched', status.includes('Last: Switched Opus → Haiku'))
+  check('/pnyx says it switched', /Last: Switched .*Opus.* → .*Haiku.*/.test(status))
   console.log(status)
+
+  gateway.routes.relay = recommends('gemini-3-flash-preview', 'trace-gemini')
+  const fromGemini = await opencode(
+    'run',
+    '--auto',
+    '--model',
+    'google/gemini-3.1-pro-preview',
+    'What colour is a lime?',
+  )
+  await Bun.sleep(1000)
+  check('the Gemini answer came from Gemini 3 Flash', fromGemini.includes('fake answer from gemini-3-flash-preview'))
+  const geminiAgent = readFileSync(geminiLog, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line))
+    .filter(one => one.tools?.length > 0)
+  check(
+    'the Gemini agent request moved inside Google, to Gemini 3 Flash',
+    geminiAgent.length === 1 && geminiAgent[0].model === 'gemini-3-flash-preview',
+  )
+  const geminiRelay = gateway.received.filter(one => one.path === '/relay/text-generation/v1/messages')[1]
+  check(
+    "the Gemini relay declared Gemini 3.1 Pro first, at OpenCode's prices",
+    /^gemini-3\.1-pro-preview;1048576;[\d.]+;[\d.]+/.test(geminiRelay?.headers['pnyx-local-suppliers'] ?? ''),
+  )
+  const geminiUsage = gateway.received.find(one => one.path === '/traces/trace-gemini/update-usage')
+  const geminiBody = JSON.parse(geminiUsage?.body ?? '{}')
+  check('the Gemini trace got its usage', geminiBody.status_code === 200 && geminiBody.completion_tokens === 7)
 } finally {
   await opencode('service', 'stop')
   anthropic.kill()
+  gemini.kill()
   await gateway.stop()
 }
 
