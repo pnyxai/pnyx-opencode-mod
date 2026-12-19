@@ -16,7 +16,8 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit -p .",
     "format": "prettier --no-semi --single-quote --arrow-parens avoid --print-width 120 --check src test scripts",
-    "e2e": "bun run scripts/e2e.ts"
+    "e2e": "bun run scripts/e2e.ts",
+    "e2e:remote": "bun run scripts/e2e-remote.ts"
   },
   "peerDependencies": {
     "@opencode/plugin": "2.6.4",

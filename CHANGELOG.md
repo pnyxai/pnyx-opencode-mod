@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Remote mode, off by default (`"remote": true`): each request of the agent loop goes to
+  PNYX as OpenCode built it, with every local model OpenCode offers declared. When the
+  routing profile has a remote model and PNYX picks it, PNYX runs it and its answer goes
+  to the chat with no local call, tool calls included. Otherwise the request goes on to
+  its provider and a local pick applies from the prompt's next request.
+- `models` option: the PNYX model and prices of each local model, by `provider/model`.
+
 ## 0.1.0
 
 First release, ported from the PNYX mod for Claude Code 0.1.0-rc.2. Needs OpenCode 2.6.4.

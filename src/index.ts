@@ -4,6 +4,7 @@ import pkg from '../package.json' with { type: 'json' }
 import { createCore } from './core'
 import type { Clock, Emitted, Host } from './core'
 import { fetchHttp } from './http'
+import type { LocalModel, ModelOption, Prices } from './remote'
 import { Pnyx } from './rpc'
 import type { Stored, Tokens } from './trace'
 import type { ModelMap } from './types'
@@ -32,6 +33,34 @@ const realClock: Clock = {
 function tokenOf(options: Readonly<Record<string, unknown>>): string {
   const option = typeof options.token === 'string' ? options.token.trim() : ''
   return option || (process.env.PNYX_TOKEN ?? '').trim()
+}
+
+/** `options.models`: only entries keyed `provider/model` with a model name, prices, or both. */
+function modelsOf(options: Readonly<Record<string, unknown>>): Record<string, ModelOption> {
+  const given = options.models
+  if (!given || typeof given !== 'object') return {}
+  return Object.fromEntries(
+    Object.entries(given as Record<string, unknown>).flatMap(([key, value]): [string, ModelOption][] => {
+      if (!key.includes('/')) return []
+      if (typeof value === 'string') return [[key, value]]
+      if (!value || typeof value !== 'object') return []
+      const { model, input, output, cache } = value as Record<string, unknown>
+      const number = (one: unknown) => (typeof one === 'number' && Number.isFinite(one) && one >= 0 ? one : undefined)
+      const option = {
+        ...(typeof model === 'string' && { model }),
+        ...(number(input) !== undefined && { input: number(input) }),
+        ...(number(output) !== undefined && { output: number(output) }),
+        ...(number(cache) !== undefined && { cache: number(cache) }),
+      }
+      return Object.keys(option).length > 0 ? [[key, option]] : []
+    }),
+  )
+}
+
+/** OpenCode's prices for a model, from its first cost tier. */
+function pricesOf(cost: readonly { input: number; output: number; cache: { read: number } }[] | undefined): Prices {
+  const first = cost?.[0]
+  return first ? { input: Number(first.input), output: Number(first.output), cache: Number(first.cache.read) } : {}
 }
 
 export default Plugin.define({
@@ -63,9 +92,22 @@ export default Plugin.define({
       emit: event => emit(event),
       log: message => console.error(`[pnyx] ${message}`),
       versions: { plugin: pkg.version, opencode: ctx.app.version },
+      fetch: (url, init) => fetch(url, init),
+      locals: async () =>
+        (await ctx.model.list()).data
+          .filter(model => model.enabled)
+          .map(
+            (model): LocalModel => ({
+              providerID: String(model.providerID),
+              id: String(model.id),
+              name: String(model.name ?? model.id),
+              prices: pricesOf(model.cost as never),
+            }),
+          ),
     }
     const url = typeof ctx.options.url === 'string' ? ctx.options.url : undefined
-    const core = createCore(host, tokenOf(ctx.options), { url })
+    const remote = ctx.options.remote === true
+    const core = createCore(host, tokenOf(ctx.options), { url, remote, models: modelsOf(ctx.options) })
 
     const rpc = await ctx.rpc.register(Pnyx, {
       state: async input => core.snapshot(((input as { sessionID?: string }).sessionID ?? null) || null),
@@ -92,6 +134,25 @@ export default Plugin.define({
       const model = await core.resolve({ sessionID: event.sessionID, kind: event.kind, model: event.model })
       if (model.id !== event.model.id) event.model = { ...event.model, id: model.id as never }
     })
+
+    // Remote mode: OpenCode's request goes to PNYX first; a remote answer stands in for the provider's.
+    if (remote) {
+      await ctx.session.hook('http.request', async event => {
+        // Whatever goes wrong here, the request goes on to its provider.
+        try {
+          const response = await core.request({
+            sessionID: event.sessionID,
+            kind: event.kind,
+            model: event.model,
+            url: event.request.url,
+            body: await event.request.clone().text(),
+          })
+          if (response) event.response = response
+        } catch (error) {
+          host.log(`remote request failed: ${error}`)
+        }
+      })
+    }
 
     const controller = new AbortController()
     void (async () => {

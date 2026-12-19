@@ -1,0 +1,22 @@
+// ~/.config/opencode/opencode.jsonc: remote mode. PNYX may answer a request with a remote
+// model of your routing profile; otherwise it recommends one of your local models.
+// The whole request goes to PNYX: read "Remote models" in the README first.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/pnyx-opencode-mod",
+      "options": {
+        "token": "{env:PNYX_TOKEN}",
+        "remote": true,
+        // Keyed provider/model as OpenCode names it. Prices in USD per million tokens, in
+        // the order input, output, cache read; one left out is the one PNYX knows, 0 is free.
+        "models": {
+          "ollama/qwen3.8-flash": { "input": 0, "output": 0, "cache": 0 },
+          "my-lab/finetune-7b": { "model": "qwen/qwen4-35b-a3b", "input": 0.2, "output": 0.6 },
+          "openrouter/deepseek-v4": "deepseek/deepseek-v4.1-flash"
+        }
+      }
+    }
+  ]
+}

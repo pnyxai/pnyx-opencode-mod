@@ -5,6 +5,8 @@ import { candidatesOf, changeKey, EMPTY_MAP, FAMILIES, findChanges, proposeMap }
 import { nameOf, relay, reportUsage } from './trace'
 import type { Declared, Relayed, Stored, Tokens } from './trace'
 import { claudeModelIn, costOf, formatCost, ROW_MODELS } from './prices'
+import { askRemote, bodyOf, formatPathOf, forOpenCode, localRows, rowOfTag } from './remote'
+import type { Fetch, LocalModel, ModelOption, Row } from './remote'
 
 export const HEALTH_EVERY_MS = 60_000
 /** How often the server checks whether a 429 pause is over. */
@@ -67,7 +69,13 @@ export type Host = {
   log: (message: string) => void
   /** The plugin's version and OpenCode's, for the `User-Agent`. */
   versions: { plugin: string; opencode: string }
+  /** Remote mode: a fetch whose answer can stream, and every model OpenCode offers. */
+  fetch?: Fetch
+  locals?: () => Promise<readonly LocalModel[]>
 }
+
+/** One model request as OpenCode is about to send it, from the `http.request` hook. */
+export type Outgoing = { sessionID: string; kind: string; model: ModelRef; url: string; body: string }
 
 export type Emitted =
   | { type: 'changed'; sessionID: string | null }
@@ -82,7 +90,14 @@ type Answered = { answer: Relayed; seconds: string }
 
 /** A relay waiting for its step, then the step it was made for. */
 type Pending = { relayed: Promise<Answered>; startedAt: number }
-type Step = Pending & { sessionID: string; model: string; started: number; firstToken: number | null }
+type Step = Pending & {
+  sessionID: string
+  model: string
+  started: number
+  firstToken: number | null
+  /** Remote mode: the relay comes from the request's `http.request`, which may run after the step starts. */
+  awaiting?: true
+}
 
 /** Everything the band, `/pnyx` and the setup dialogs show for one session. */
 export type Snapshot = {
@@ -186,7 +201,7 @@ export function ago(ms: number): string {
 }
 
 export function routingLine(
-  { check, saved, changes, balance, down, behavior, limitedUntil }: Shared,
+  { check, saved, changes, balance, down, behavior, limitedUntil, remote }: Shared,
   { off, stopped }: Pick<SessionState, 'off' | 'stopped'>,
   now: number,
 ): Line {
@@ -215,7 +230,11 @@ export function routingLine(
   const isAllWell = !down && saved !== null && changes.length === 0
 
   return {
-    facts: [down ? `Unreachable (${down})` : 'Connected', ...(saved ? [] : ['No model map, see /pnyx setup'])],
+    facts: [
+      down ? `Unreachable (${down})` : 'Connected',
+      ...(saved ? [] : ['No model map, see /pnyx setup']),
+      ...(remote ? ['Remote models on'] : []),
+    ],
     behavior,
     // Four decimals: one relay costs about USD 0.0001, which two would never show.
     ...(balance !== null && Number.isFinite(usd) && { balance: usd.toFixed(4) }),
@@ -226,8 +245,12 @@ export function routingLine(
 /** What the session's main requests cost and where they ran, as `$0.12 · Haiku 7 · Opus 3`; none before the first. */
 export function spentOf({ cost, requests }: SessionState['spend']): string | null {
   const ran = FAMILIES.filter(family => requests[family])
-  if (ran.length === 0) return null
-  return [formatCost(cost), ...ran.map(family => `${LABELS[family]} ${requests[family]}`)].join(' · ')
+  if (ran.length === 0 && !requests.remote) return null
+  return [
+    formatCost(cost),
+    ...ran.map(family => `${LABELS[family]} ${requests[family]}`),
+    ...(requests.remote ? [`Remote ${requests.remote}`] : []),
+  ].join(' · ')
 }
 
 /**
@@ -249,7 +272,7 @@ const newSession = (): SessionState => ({
   spend: { cost: 0, requests: {} },
   stopped: null,
   isStopFinal: false,
-  relays: { recommended: 0, late: 0, failed: 0, lastError: null },
+  relays: { recommended: 0, late: 0, failed: 0, remote: 0, lastError: null },
   lastRequest: null,
   prompt: 0,
   decided: null,
@@ -259,7 +282,15 @@ const newSession = (): SessionState => ({
 })
 
 /** The server part's state and behavior, for every session of one OpenCode location. */
-export function createCore(host: Host, token: string, configured: { url?: string } = {}) {
+export type Configured = {
+  url?: string
+  /** Remote mode: send each request to PNYX, which may answer it with a remote model. */
+  remote?: boolean
+  /** Remote mode: the PNYX model and prices of local models, by `provider/model`. */
+  models?: Readonly<Record<string, ModelOption>>
+}
+
+export function createCore(host: Host, token: string, configured: Configured = {}) {
   const { clock } = host
   // A URL from the plugin options stands in for the gateway's until one is set in /pnyx setup.
   const defaultUrl =
@@ -281,6 +312,7 @@ export function createCore(host: Host, token: string, configured: { url?: string
     behavior: DEFAULT_BEHAVIOR,
     url: defaultUrl,
     proposal: null,
+    remote: configured.remote === true && host.fetch !== undefined && host.locals !== undefined,
   }
   const sessions = new Map<string, SessionState>()
   const parents = new Map<string, string | null>()
@@ -496,6 +528,9 @@ export function createCore(host: Host, token: string, configured: { url?: string
       case 'failed':
         decided(sessionID, { text: `Failed (${relayed.message}) · request unchanged`, seconds })
         return count(state, failed, relayed.message)
+      case 'remote':
+        if (relayed.balance !== null) shared.balance = relayed.balance
+        return count(state, 'remote')
     }
   }
 
@@ -504,14 +539,14 @@ export function createCore(host: Host, token: string, configured: { url?: string
    * answer; a question left open closes after ASK_MS and keeps the model, and one that no
    * TUI shows within SEEN_MS is not asked at all.
    */
-  async function askSwitch(sessionID: string, pick: Family, from: string): Promise<Pressed | 'unanswered' | 'nobody'> {
+  async function askSwitch(sessionID: string, pick: string, from: string): Promise<Pressed | 'unanswered' | 'nobody'> {
     const state = sessionOf(sessionID)
     const id = `ask-${++asked}`
     const until = clock.now() + ASK_MS
     const isSeen = new Promise<true>(resolve => seen.set(id, () => resolve(true)))
     const pressed = new Promise<Pressed>(resolve => answering.set(id, resolve))
     state.asking = { id, sessionID, pick, from, until }
-    host.emit({ type: 'ask', id, sessionID, pick: LABELS[pick], from, until })
+    host.emit({ type: 'ask', id, sessionID, pick, from, until })
     changed(sessionID)
     try {
       if (!(await Promise.race([isSeen, clock.sleep(SEEN_MS).then(() => false)]))) return 'nobody'
@@ -561,7 +596,7 @@ export function createCore(host: Host, token: string, configured: { url?: string
       })
       return null
     }
-    const answered = shared.behavior === 'switch' ? 'yes' : await askSwitch(sessionID, target, from)
+    const answered = shared.behavior === 'switch' ? 'yes' : await askSwitch(sessionID, pick, from)
     if (answered === 'yes') {
       decided(
         sessionID,
@@ -598,6 +633,13 @@ export function createCore(host: Host, token: string, configured: { url?: string
       if (!id || id === model.id) return model
       state.moved ??= { from: model.id, to: id }
       return { providerID: model.providerID, id }
+    }
+
+    // Remote mode asks PNYX in `request`, once OpenCode has built the request; what an earlier
+    // request of this prompt decided holds for this one.
+    if (shared.remote) {
+      if (isPromptStart) state.decided = { prompt: state.prompt, model: null }
+      return apply(state.decided?.model ?? null)
     }
 
     const declared = declaredOf(state)
@@ -659,6 +701,7 @@ export function createCore(host: Host, token: string, configured: { url?: string
         model,
         started,
         firstToken: null,
+        ...(shared.remote && { awaiting: true as const }),
       })
     sessionOf(sessionID).model = model
   }
@@ -674,9 +717,11 @@ export function createCore(host: Host, token: string, configured: { url?: string
     if (!step) return
     steps.delete(messageID)
     const state = sessionOf(step.sessionID)
+    const { answer } = await step.relayed
+    // A remote answer was counted at its exact cost when it came, and PNYX keeps its own usage.
+    if (answer.kind === 'remote') return changed(step.sessionID)
     if (isDone && tokens && (await parentOf(step.sessionID)) === null) addSpend(state, step.model, tokens)
 
-    const { answer } = await step.relayed
     if (answer.kind !== 'recommended') return
     const error = await reportUsage(host.http, connection, answer.traceId, {
       tokens: isDone ? tokens : null,
@@ -706,6 +751,122 @@ export function createCore(host: Host, token: string, configured: { url?: string
       requests: { ...state.spend.requests, [ran]: (state.spend.requests[ran] ?? 0) + 1 },
     }
     changed()
+  }
+
+  /** Remote mode: hands a relay to the step it was made for, whether that step started already or not. */
+  function attach(sessionID: string, relayed: Promise<Answered>): void {
+    const waiting = [...steps.values()].reverse().find(step => step.sessionID === sessionID && step.awaiting)
+    if (waiting) {
+      waiting.relayed = relayed
+      delete waiting.awaiting
+      return
+    }
+    pending.set(sessionID, { relayed, startedAt: clock.now() })
+  }
+
+  /** Remote mode: the prompt each session last decided a local model for. */
+  const decidedPrompt = new Map<string, number>()
+  /** Remote mode: the prompt in which PNYX last failed a session's request; the rest of it goes on without asking. */
+  const failedPrompt = new Map<string, number>()
+
+  /**
+   * Remote mode: what a local pick does. The request it came with is already built for the
+   * model in use, so a switch holds from the prompt's next request; a model of another provider
+   * is only shown, since OpenCode moves a request only inside its own provider.
+   */
+  function chooseLocal(sessionID: string, model: ModelRef, rows: readonly Row[], tag: string | null, seconds: string) {
+    const state = sessionOf(sessionID)
+    const row = tag ? rowOfTag(rows, tag, model.providerID) : null
+    if (!row) {
+      const text = tag ? `Recommends ${tag}, which no local model stands for` : 'Gave no recommendation'
+      return decided(sessionID, { text: `${text} · request unchanged`, seconds })
+    }
+    const pick = row.label
+    const from = rows.find(one => one.providerID === model.providerID && one.id === model.id)?.label ?? model.id
+    if (row.providerID === model.providerID && row.id === model.id)
+      return decided(sessionID, { text: `Confirms ${pick}`, seconds })
+    if (row.providerID !== model.providerID)
+      return decided(sessionID, {
+        text: `Recommends ${pick} (${row.providerID}) · kept ${from}, another provider`,
+        seconds,
+      })
+    if (shared.behavior === 'observe') return decided(sessionID, { text: `Recommends ${pick}`, seconds })
+
+    const prompt = state.prompt
+    const switched = (notify?: '⇄') => {
+      if (state.decided?.prompt === prompt) state.decided = { prompt, model: row.id }
+      decided(sessionID, { text: `Switched ${from} → ${pick} from the next request`, seconds }, notify)
+    }
+    if (shared.behavior === 'switch') return switched('⇄')
+    // The request goes on while the question is open: the answer is for the next one.
+    void askSwitch(sessionID, pick, from).then(answered => {
+      if (answered === 'yes') return switched()
+      const why = { no: '', unanswered: ', ignored', nobody: ', nobody to ask' }[answered]
+      decided(sessionID, { text: `Recommends ${pick} · kept ${from}${why}`, seconds })
+    })
+  }
+
+  /**
+   * Remote mode, `http.request`: sends the request OpenCode built to PNYX. Resolves to PNYX's
+   * answer when a remote model ran, so OpenCode uses it and calls no local model; null lets the
+   * request go on to its provider.
+   */
+  async function request({ sessionID, kind, model, url, body }: Outgoing): Promise<Response | null> {
+    if (!shared.remote || kind !== 'primary') return null
+    await meet(sessionID)
+    const state = sessionOf(sessionID)
+    const { check, limitedUntil } = shared
+    if (state.off || state.stopped || limitedUntil !== null || (check.kind !== 'ok' && check.kind !== 'unreachable'))
+      return null
+    // Each request waits up to REMOTE_WAIT_MS for PNYX: after one failure, the prompt's other steps do not wait again.
+    if (failedPrompt.get(sessionID) === state.prompt) return null
+
+    const path = formatPathOf(url)
+    if (!path) {
+      decided(sessionID, { text: `Not sent: PNYX takes no requests in ${model.providerID}'s format`, seconds: null })
+      return null
+    }
+    const json = bodyOf(body)
+    if (!json) return null
+
+    const rows = localRows(await host.locals!(), shared.models, configured.models ?? {}, shared.saved)
+    const isSubagent = (await parentOf(sessionID)) !== null
+    const startedAt = clock.now()
+    const outcome = await askRemote(host.fetch!, connection, {
+      path,
+      body: json,
+      rows,
+      sessionID: await rootOf(sessionID),
+    })
+    const seconds = ((clock.now() - startedAt) / 1000).toFixed(1)
+
+    if (outcome.kind === 'remote') {
+      const { traceId, cost, balance, supplier } = outcome
+      const answer: Relayed = { kind: 'remote', traceId, cost, balance, supplier }
+      attach(sessionID, Promise.resolve({ answer, seconds }))
+      await record(sessionID, answer, false, seconds)
+      if (!isSubagent && cost !== null) {
+        state.spend = {
+          cost: state.spend.cost + cost,
+          requests: { ...state.spend.requests, remote: (state.spend.requests.remote ?? 0) + 1 },
+        }
+      }
+      // Four decimals, as the balance: one remote answer often costs under a cent.
+      const charged = cost === null ? '' : ` · $${cost.toFixed(4)}`
+      decided(sessionID, { text: `Remote ${supplier ?? 'model'} answered${charged}`, seconds })
+      return forOpenCode(outcome.response)
+    }
+
+    const { relayed } = outcome
+    if (relayed.kind === 'failed') failedPrompt.set(sessionID, state.prompt)
+    attach(sessionID, Promise.resolve({ answer: relayed, seconds }))
+    await record(sessionID, relayed, false, seconds)
+    // Only the prompt's first answer decides, and a subagent's never does.
+    if (relayed.kind === 'recommended' && !isSubagent && decidedPrompt.get(sessionID) !== state.prompt) {
+      decidedPrompt.set(sessionID, state.prompt)
+      chooseLocal(sessionID, model, rows, relayed.tag, seconds)
+    }
+    return null
   }
 
   const known = new Map<string, Promise<void>>()
@@ -766,7 +927,7 @@ export function createCore(host: Host, token: string, configured: { url?: string
       lastRequest: state.lastRequest,
       asking: state.asking && {
         id: state.asking.id,
-        pick: LABELS[state.asking.pick],
+        pick: state.asking.pick,
         from: state.asking.from,
         until: state.asking.until,
       },
@@ -793,7 +954,11 @@ export function createCore(host: Host, token: string, configured: { url?: string
       `Mode: ${capitalized(shared.behavior)}`,
       ...(balance ? [`Balance: $${balance}`] : []),
       ...(shared.saved ? [] : ['Models: none yet · /pnyx setup']),
-      `Requests: ${state.relays.recommended} recommended · ${state.relays.late} late · ${state.relays.failed} failed`,
+      [
+        `Requests: ${state.relays.recommended} recommended`,
+        ...(shared.remote ? [`${state.relays.remote} remote`] : []),
+        `${state.relays.late} late · ${state.relays.failed} failed`,
+      ].join(' · '),
       ...(last
         ? [
             [
@@ -803,7 +968,7 @@ export function createCore(host: Host, token: string, configured: { url?: string
             ].join(' · '),
           ]
         : []),
-      ...(spent ? [`Spent: ${spent} (list prices)`] : []),
+      ...(spent ? [`Spent: ${spent} (${shared.remote ? 'list prices, remote at its charge' : 'list prices'})`] : []),
       ...(state.relays.lastError ? [`Last error: ${state.relays.lastError}`] : []),
       '/pnyx setup · /pnyx models · /pnyx balance',
     ].join('\n')
@@ -906,6 +1071,7 @@ export function createCore(host: Host, token: string, configured: { url?: string
     start,
     stop: () => stopTimers.forEach(stop => stop()),
     resolve,
+    request,
     step,
     stepStarted,
     firstToken,

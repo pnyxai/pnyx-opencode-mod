@@ -24,6 +24,11 @@ export type Relayed =
    */
   | { kind: 'stopped'; message: string; isFinal: boolean; status?: 401 | 402 }
   | { kind: 'failed'; message: string }
+  /**
+   * Remote mode only: a remote model of the routing profile answered, so nothing ran locally.
+   * `cost` is `Pnyx-Cost-Usd`, the exact charge; `supplier` is `Pnyx-Trace-Supplier`.
+   */
+  | { kind: 'remote'; traceId: string | null; cost: number | null; balance: string | null; supplier: string | null }
 
 /** The parts of OpenCode's stored session messages (`SessionMessage.Info`) the payload is built from. */
 export type Stored =
@@ -132,7 +137,7 @@ export function contextTokensOf(messages: readonly Stored[]): number {
   return last?.tokens ? last.tokens.input + last.tokens.cache.read + last.tokens.cache.write : 0
 }
 
-function readAnswer(answer: Answer): Relayed {
+export function readAnswer(answer: Answer): Relayed {
   if ('error' in answer) return { kind: 'failed', message: answer.error }
 
   const { status, text } = answer
@@ -141,7 +146,7 @@ function readAnswer(answer: Answer): Relayed {
   if (status === 200) {
     const traceId = header('pnyx-trace-router')
 
-    if (header('pnyx-local-request') !== 'true') {
+    if (header('pnyx-local-request')?.trim().toLowerCase() !== 'true') {
       return { kind: 'stopped', message: 'PNYX ran another model and charged for it', isFinal: true }
     }
     if (!traceId) return { kind: 'failed', message: 'PNYX sent no trace id' }

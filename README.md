@@ -37,6 +37,13 @@
   `/pnyx off project` stops it for the OpenCode project you are in, in this and every
   later session. To stop it everywhere, remove the plugin from `plugins` or add
   `"-pnyx"` there.
+- **Remote mode sends the whole request, and PNYX may answer it.** With `"remote": true`
+  (off by default), each request of the agent loop goes to PNYX exactly as OpenCode built
+  it for your provider: system prompt, tool definitions and the whole conversation, with
+  the same secrets redacted. Your provider's key never goes with it. If your routing
+  profile has a remote model that PNYX picks, PNYX runs it and its answer is what you
+  see; that remote model's provider gets your request too. See
+  [Remote models](#remote-models).
 - **Traces show the PNYX model, not the Claude one.** The request runs on Claude, but the
   trace names the PNYX model mapped to that Claude model, until PNYX can store the real
   one.
@@ -105,9 +112,68 @@ any time with `/pnyx setup`. More configurations are in [`examples/`](examples).
 |---|---|---|
 | `token` | `PNYX_TOKEN` from the environment | Your PNYX token. Use `"{env:PNYX_TOKEN}"` or `"{file:…}"`, never the token itself |
 | `url` | `https://gateway.pnyxai.com` | The PNYX URL until `/pnyx setup` saves another. Same rules: `https://`, or `http://` on localhost, no user name |
+| `remote` | `false` | Remote mode: PNYX may answer a request with a remote model of your routing profile. See [Remote models](#remote-models) |
+| `models` | none | Remote mode only. For a model OpenCode offers, keyed `provider/model`: the PNYX model it stands for, its prices in USD per million tokens, or both. See [Remote models](#remote-models) |
 
 Everything else (the URL you save, the mode, the map) is set in the TUI and kept in
 OpenCode's storage for this plugin, shared by every session of that server.
+
+## Remote models
+
+Words used here: a **local** model is one OpenCode runs for you, because you have it in
+OpenCode (Anthropic, Ollama, any provider you set up). A **remote** model is one PNYX
+runs, because your token's routing profile has it, with a key kept in PNYX.
+
+With `"remote": true` in the plugin options, each request of the agent loop goes to PNYX
+first, as OpenCode built it, and the plugin tells PNYX which local models you have. Then
+one of two things happens:
+
+1. **PNYX picks a local model.** It answers which one, and the request goes on to your
+   provider as usual. This is all that can happen when your routing profile has no remote
+   model. What a pick of another model does depends on your mode, as above, with two
+   differences: the request PNYX answered is already built for the model in use, so a
+   switch holds from the prompt's next request; and a model of another provider is only
+   shown, since OpenCode moves a request only inside its provider.
+2. **PNYX picks a remote model.** PNYX runs it and streams its answer back, in your
+   provider's format, and that answer is what OpenCode shows and acts on: no local model
+   is called. Tool calls work as usual: OpenCode runs the tool and the next request goes
+   to PNYX again. The band shows `Remote <model> answered · $<charge>`, and what the
+   session spent adds PNYX's exact charge.
+
+If PNYX refuses, fails, or does not start answering within 20 seconds, the request goes
+on to your provider. After a failure, the rest of that prompt goes to your provider without
+waiting for PNYX again. A 401 or a 402 stops PNYX for the session, as without remote mode.
+PNYX takes the Anthropic Messages, OpenAI Chat Completions and OpenAI Responses formats;
+a request in any other format goes straight to its provider.
+
+**Which local models PNYX sees.** Each model OpenCode offers is declared under the PNYX
+model that stands for it: the one you name in `models`, else for a Claude model on the
+`anthropic` provider the one your `/pnyx setup` map gives its family, else the PNYX model
+of the same name. A model with none is not declared, so PNYX never picks it.
+
+**Prices.** PNYX weighs each local model by its price. The plugin sends OpenCode's prices
+for the model when OpenCode has them, and the ones you set in `models` win, each on its
+own. A price left out is the one PNYX knows for the model it stands for; `0` means free,
+such as a model on your own machine. A model you set up yourself often has no price in
+OpenCode, so set it in `models`:
+
+```jsonc
+"options": {
+  "token": "{env:PNYX_TOKEN}",
+  "remote": true,
+  "models": {
+    // A model on your machine: it stands for qwen3.8-flash and costs nothing.
+    "ollama/qwen3.8-flash": { "input": 0, "output": 0, "cache": 0 },
+    // A model PNYX does not list under its own name.
+    "my-lab/finetune-7b": { "model": "qwen/qwen4-35b-a3b", "input": 0.2, "output": 0.6 },
+    // Only the PNYX model.
+    "openrouter/deepseek-v4": "deepseek/deepseek-v4.1-flash"
+  }
+}
+```
+
+The prices go in the order input, output, cache read: a price left out ends the list for
+that model, so a model with only `output` sends no price at all.
 
 ## Features
 
@@ -221,11 +287,12 @@ bun run format
 
 ```bash
 OPENCODE_BIN=/path/to/opencode bun run e2e
+OPENCODE_BIN=/path/to/opencode bun run e2e:remote
 ```
 
 `bun test` needs no network and no token: PNYX is a local stub (`test/gateway-stub.ts`).
-`bun run e2e` starts a real OpenCode with a fake Anthropic API and the stub, in a
-throwaway `HOME`, and spends nothing.
+`bun run e2e` and `bun run e2e:remote` start a real OpenCode with a fake Anthropic API and
+the stub, in a throwaway `HOME`, and spend nothing.
 
 How it is built and why: [`SPEC.md`](SPEC.md). How to work on it: [`CLAUDE.md`](CLAUDE.md).
 Changes: [`CHANGELOG.md`](CHANGELOG.md). To report a

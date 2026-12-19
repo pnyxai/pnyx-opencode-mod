@@ -267,6 +267,77 @@ times input (OpenCode does not split one-hour writes). A model missing from the 
 priced as the newest of its row; one of no row is not counted. The band hides the figure
 while the session is off or refused.
 
+### 3.11 Remote mode
+
+Off unless the plugin options have `"remote": true`. Words: a **local** model is one
+OpenCode runs (any model OpenCode offers); a **remote** model is one PNYX runs, from the
+token's routing profile, with a key kept in PNYX.
+
+**Where.** `ctx.session.hook("http.request")`, which runs before every HTTP request of a
+model call, for every provider, with the `Request` OpenCode built; a hook that sets
+`event.response` makes OpenCode skip the request and read that response as the
+provider's (**read**, `packages/core/src/session/model-request.ts` L586-597 at v2.6.4;
+**tested** with `bun run e2e:remote`). `ctx.aisdk.hook("language")` was not used: it runs
+only for models of AI SDK packages, and Anthropic and the other catalog providers are
+native in 2.6.4 (**read**, `model-resolver.ts` L239-258).
+
+**What goes to PNYX.** For a request of `kind: "primary"` whose URL ends in
+`/v1/messages`, `/v1/chat/completions` or `/v1/responses`:
+`POST {url}/relay/text-generation/<that ending>` with OpenCode's body as it is, but
+`model` set to `PNYX/router` and every string redacted as in 3.4 (`stream`, `system`,
+`tools` and the rest stay). Headers are only these; the provider's headers and key never
+go (unit-tested, and checked in `e2e:remote`):
+
+| Header | Value |
+|---|---|
+| `Authorization` | `Bearer <token>` |
+| `Pnyx-Sidecar-Request` | `true` |
+| `Pnyx-Local-Suppliers` | per local model with a PNYX model, `<name>;<max_model_len>[;<input>[;<output>[;<cache read>]]]`; left out with none |
+| `x-claude-code-session-id` | the root session's id |
+| `User-Agent` | as in 3.4 |
+
+There is no `Pnyx-Supplier-Allow`: a request's allow list wins over the profile's lists,
+so it would keep remote models out (**read** in the gateway's
+code). The prices are optional segments, USD per million tokens, input, output,
+cache read; a segment left out keeps the price PNYX knows for that model, `0` is free
+(**read** in the gateway's code). The plugin sends the `models` option's prices,
+else OpenCode's (`cost[0]` of the model), each on its own, and stops at the first one
+missing.
+
+**Which local models.** Every enabled model of `ctx.model.list()`, under the PNYX model
+that stands for it: the `models` option's, else (a Claude model on `anthropic`) the saved
+map's row for its family, else the PNYX model of the same name, compared without
+provider, case, punctuation, date or `latest`. A model with none is not declared. One
+PNYX name is declared once.
+
+**The answer**, read as Iris Sidecar reads it (**read**, `pnyxai/iris-sidecar` `ab1785c`,
+`src/relay.rs` L946-958):
+
+| Answer | What the plugin does |
+|---|---|
+| 2xx, `Pnyx-Local-Request` other than `true` (in any case), or no such header | A remote model answered: OpenCode gets PNYX's status, body (as it streams) and its `Content-Type`, nothing else. Counted as remote; the spend adds `Pnyx-Cost-Usd`; no `update-usage` (the gateway records a remote relay's usage itself, **read** in the gateway's docs) |
+| 2xx, `Pnyx-Local-Request: true` | A local pick, read as in 3.4 (`relay_data.model_tag`); the request goes on to its provider and its step reports usage as in 3.9 |
+| Any other | As in 3.5; the request goes on to its provider |
+| No answer starting within 20 s | Failed; the request goes on to its provider |
+
+After a failure (a network error, no answer within 20 s, or any answer read as failed in 3.5)
+the rest of that prompt's requests go straight to their provider without asking PNYX, so a
+hung gateway costs one wait per prompt, not one per step. The next prompt asks again.
+
+Iris returns a 4xx to its caller; the plugin lets the request go on locally instead, as
+it does without remote mode, so PNYX never blocks the user's work.
+
+**A local pick.** Only the prompt's first answer decides, and never a subagent's. The
+request it came with is already built for the model in use, so a pick of another model
+of the same provider holds from the prompt's next request: `observe` shows it, `switch`
+moves the next requests, `ask` asks without holding the request and a yes moves the next
+ones. A pick of another provider is only shown (`experimental.model.resolve` moves a
+request only inside its provider, **read**). The next prompt starts again from the
+session's model.
+
+**Order.** `session.step.started` may come before or after the hook; the relay is joined
+to the step either way (unit-tested both ways).
+
 ## 4. PNYX endpoints
 
 All through `send()` in `http.ts`: `fetch`, `redirect: "manual"`, 10 s timeout,
@@ -303,6 +374,10 @@ any answer or error before it is read.
 - `bun run e2e` (`scripts/e2e.ts`) runs a real OpenCode service with the plugin, a fake
   Anthropic API and the gateway stub, in a throwaway `HOME`. It is not part of `bun test`
   because it needs the OpenCode binary.
+- `bun run e2e:remote` (`scripts/e2e-remote.ts`) does the same with `remote: true`, in
+  three prompts: a remote text answer (no local call), a remote tool call that OpenCode
+  runs before the remote model's answer, and a local pick in `switch` that moves the
+  prompt's next request to Haiku. It checks the provider key never reached the stub.
 - The TUI was run by hand in `tmux` against the same setup.
 - No CI or release workflow yet.
 
@@ -314,6 +389,10 @@ any answer or error before it is read.
 - **`opencode run --standalone` ends with its server**, so its last trace may get no
   metrics (**inferred**; with the background service the metrics arrived, **tested**).
 - **Large conversations.** A request over 4 MiB is not relayed.
+- **Remote mode moves a local pick one request late**, and never to another provider
+  (3.11).
+- **Remote mode and formats.** Only Anthropic Messages, OpenAI Chat Completions and OpenAI
+  Responses go to PNYX; a WebSocket transport was not checked.
 - **No Desktop UI.** OpenCode Desktop gets the server part only: relays, traces,
   `observe` and `switch`; `ask` finds nobody to ask.
 
@@ -327,6 +406,11 @@ any answer or error before it is read.
   history, so that a new topic can lower the model while a follow-up keeps it?
 - **Interrupting during the wait.** What OpenCode does with a resolve hook still waiting
   when the user interrupts was not checked.
+- **Remote tool calls from other formats.** The remote tool call was tested with a
+  remote answer in the Anthropic format. Whether PNYX turns a remote model's tool calls
+  into the request's format for every pair of formats was not checked.
+- **Which remote models a profile has.** The plugin cannot list them, so the band names a
+  remote model only once it answered (`Pnyx-Trace-Supplier`).
 - **Prices kept by hand.** As in the Claude Code mod; OpenCode's catalog has prices too,
   which could replace the table one day (D15).
 
@@ -338,7 +422,12 @@ any answer or error before it is read.
 - **The token in config.** `options` is plain text; a literal token in a project's
   `opencode.json` could be committed. The README and the setup say to use the
   environment.
-- **Latency.** The first request of each prompt waits up to 6 s.
+- **Latency.** The first request of each prompt waits up to 6 s. In remote mode every
+  request waits for PNYX to start answering, up to 20 s; after one failure the rest of the
+  prompt does not wait.
+- **Remote mode privacy.** The whole request, system prompt and tool definitions included,
+  goes to PNYX, and to the remote model's provider when one answers. The README says so
+  before install.
 - **Cost of a switch.** A switch pays a cache write on the other model.
 - **An experimental hook.** If OpenCode changes `experimental.model.resolve`, the plugin
   stops deciding; relays would stop with it.

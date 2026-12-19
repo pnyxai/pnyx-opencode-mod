@@ -5,7 +5,14 @@
  */
 import { LEADERBOARD, MODELS } from './fixtures'
 
-export type Reply = { status: number; body?: unknown; headers?: Record<string, string>; delayMs?: number }
+/** `then`: the route's answer from the next request on, once this one was given. */
+export type Reply = {
+  status: number
+  body?: unknown
+  headers?: Record<string, string>
+  delayMs?: number
+  then?: Reply
+}
 
 export type Received = { method: string; path: string; headers: Record<string, string>; body: string }
 
@@ -30,6 +37,76 @@ export const recommends = (tag: string, traceId = 'trace1'): Reply => ({
   },
 })
 
+/** One server-sent event of the Anthropic Messages stream. */
+const event = (type: string, data: Record<string, unknown>) =>
+  `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+
+/**
+ * A remote model's answer, as PNYX streams it back in the request's own format (here the
+ * Anthropic Messages stream), with `Pnyx-Local-Request: false` and the charge. `tool` makes
+ * the remote model call that tool instead of answering in text.
+ */
+export function remoteAnswer({
+  text = 'fake answer from remote gpt-x',
+  model = 'gpt-x',
+  cost = '0.004',
+  traceId = 'trace-remote',
+  tool,
+}: {
+  text?: string
+  model?: string
+  cost?: string
+  traceId?: string
+  tool?: { name: string; input: unknown }
+} = {}): Reply {
+  const block = tool
+    ? [
+        event('content_block_start', {
+          index: 0,
+          content_block: { type: 'tool_use', id: 'toolu_remote', name: tool.name, input: {} },
+        }),
+        event('content_block_delta', {
+          index: 0,
+          delta: { type: 'input_json_delta', partial_json: JSON.stringify(tool.input) },
+        }),
+      ]
+    : [
+        event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+        event('content_block_delta', { index: 0, delta: { type: 'text_delta', text } }),
+      ]
+  return {
+    status: 200,
+    body: [
+      event('message_start', {
+        message: {
+          id: 'msg_remote',
+          type: 'message',
+          role: 'assistant',
+          model,
+          content: [],
+          stop_reason: null,
+          usage: { input_tokens: 30, output_tokens: 1 },
+        },
+      }),
+      ...block,
+      event('content_block_stop', { index: 0 }),
+      event('message_delta', {
+        delta: { stop_reason: tool ? 'tool_use' : 'end_turn' },
+        usage: { output_tokens: 9 },
+      }),
+      event('message_stop', {}),
+    ].join(''),
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Pnyx-Local-Request': 'false',
+      'Pnyx-Trace-Router': traceId,
+      'Pnyx-Trace-Supplier': model,
+      'Pnyx-Cost-Usd': cost,
+      'Pnyx-Budget-Total-Usd': '24.95',
+    },
+  }
+}
+
 export const DEFAULT_ROUTES: Routes = {
   models: { status: 200, body: MODELS, headers: { 'Pnyx-Budget-Total-Usd': '24.96' } },
   leaderboard: { status: 200, body: LEADERBOARD },
@@ -46,7 +123,7 @@ const routeOf = (path: string): keyof Routes | null => {
   if (path.startsWith('/insights/models')) return 'models'
   if (path.startsWith('/insights/leaderboard')) return 'leaderboard'
   if (path === '/healthz') return 'healthz'
-  if (path === '/relay/text-generation/v1/messages') return 'relay'
+  if (/^\/relay\/text-generation\/v1\/(messages|chat\/completions|responses)$/.test(path)) return 'relay'
   if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'
   if (path === '/consumption/budget') return 'budget'
   return null
@@ -78,6 +155,7 @@ export function startGateway(routes: Partial<Routes> = {}, port = 0): Gateway {
       const route = routeOf(url.pathname)
       if (!route) return new Response(JSON.stringify({ message: 'not found' }), { status: 404 })
       const reply = current[route]
+      if (reply.then) current[route] = reply.then
       if (reply.delayMs) await Bun.sleep(reply.delayMs)
       const body = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body ?? {})
       return new Response(body, {

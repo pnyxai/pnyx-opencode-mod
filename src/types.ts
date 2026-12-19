@@ -35,7 +35,14 @@ export type Check = { kind: 'checking' | 'no-token' | 'ok' } | Failure
 /** One request's outcome as the band shows it; `seconds` is PNYX's latency, when it answered, and `at` when it was shown. */
 export type Outcome = { text: string; seconds: string | null; at: number }
 
-export type Relays = { recommended: number; late: number; failed: number; lastError: string | null }
+export type Relays = {
+  recommended: number
+  late: number
+  failed: number
+  /** Remote mode: requests a remote model answered. */
+  remote: number
+  lastError: string | null
+}
 
 /** What the server keeps for the whole plugin: every session of this OpenCode location shares it. */
 export type Shared = {
@@ -55,6 +62,8 @@ export type Shared = {
   url: string
   /** The map PNYX proposed on the first start, until the user answers it. */
   proposal: ModelMap | null
+  /** Remote mode: PNYX may answer with a remote model of the routing profile. */
+  remote?: boolean
 }
 
 /** What the server keeps for one OpenCode session. */
@@ -62,7 +71,7 @@ export type SessionState = {
   /** `/pnyx off` for this session, or `/pnyx off project` for the project it runs in. */
   off: 'session' | 'project' | null
   /** What this session's main requests cost at list price, and how many ran on each row. */
-  spend: { cost: number; requests: Partial<Record<Family, number>> }
+  spend: { cost: number; requests: Partial<Record<Family | 'remote', number>> }
   /** Why PNYX refused every relay of this session, if it did. */
   stopped: string | null
   /** The stop is one that `/pnyx` cannot see fixed: a charge, or the profile. */
@@ -82,4 +91,5 @@ export type SessionState = {
   model: string | null
 }
 
-export type Asking = { id: string; sessionID: string; pick: Family; from: string; until: number }
+/** `pick` and `from` are the models' names, as the question shows them. */
+export type Asking = { id: string; sessionID: string; pick: string; from: string; until: number }

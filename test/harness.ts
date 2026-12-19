@@ -6,6 +6,7 @@
 import { createCore, SEEN_MS } from '../src/core'
 import type { Clock, Emitted, Host } from '../src/core'
 import type { Http } from '../src/http'
+import type { Fetch, LocalModel, ModelOption } from '../src/remote'
 import type { Stored } from '../src/trace'
 import { DEFAULT_ROUTES } from './gateway-stub'
 import type { Received, Reply, Routes } from './gateway-stub'
@@ -68,7 +69,18 @@ export type World = {
   project?: string
   /** The `url` of the plugin options. */
   url?: string
+  /** Remote mode: the `remote` and `models` options, and the models OpenCode offers. */
+  remote?: boolean
+  models?: Record<string, ModelOption>
+  locals?: LocalModel[]
 }
+
+/** OpenCode's own Anthropic models, with its prices. */
+export const LOCALS: LocalModel[] = [
+  { providerID: 'anthropic', id: 'claude-haiku-5-5', name: 'Haiku 5.5', prices: { input: 1, output: 5, cache: 0.1 } },
+  { providerID: 'anthropic', id: 'claude-opus-5-5', name: 'Opus 5.5', prices: { input: 5, output: 25, cache: 0.5 } },
+  { providerID: 'ollama', id: 'qwen3.8-flash', name: 'Qwen 3.8 Flash', prices: {} },
+]
 
 const ANTHROPIC = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-5']
 
@@ -85,7 +97,7 @@ export function fakeOpenCode(world: World = {}) {
     if (path.startsWith('/insights/models')) return 'models'
     if (path.startsWith('/insights/leaderboard')) return 'leaderboard'
     if (path === '/healthz') return 'healthz'
-    if (path === '/relay/text-generation/v1/messages') return 'relay'
+    if (/^\/relay\/text-generation\/v1\/(messages|chat\/completions|responses)$/.test(path)) return 'relay'
     if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'
     if (path === '/consumption/budget') return 'budget'
     return null
@@ -98,6 +110,7 @@ export function fakeOpenCode(world: World = {}) {
     if (!route) return { status: 404, headers: {}, text: '{}' }
     const reply: Reply = routes[route]
     if (reply instanceof Error) throw reply
+    if (reply.then) routes[route] = reply.then
     if (reply.delayMs) await clock.sleep(reply.delayMs)
     return {
       status: reply.status,
@@ -106,8 +119,39 @@ export function fakeOpenCode(world: World = {}) {
     }
   }
 
+  /** The remote-mode fetch: the same routes, answered as a `Response` whose body can stream. */
+  const fetch: Fetch = async (url, init) => {
+    const { pathname, search } = new URL(url)
+    const headers = lower(init.headers as Record<string, string>)
+    received.push({
+      method: init.method ?? 'GET',
+      path: `${pathname}${search}`,
+      headers,
+      body: String(init.body ?? ''),
+    })
+    const route = routeOf(pathname)
+    if (!route) return new Response('{}', { status: 404 })
+    const reply: Reply = routes[route]
+    if (reply instanceof Error) throw reply
+    if (reply.then) routes[route] = reply.then
+    if (reply.delayMs) {
+      // Waits on the fake clock, and gives up as a real fetch does when the mod stops waiting.
+      await new Promise<void>((resolve, reject) => {
+        void clock.sleep(reply.delayMs!).then(resolve)
+        init.signal?.addEventListener('abort', () => reject(new Error('The operation was aborted.')))
+      })
+    }
+    const body = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body ?? {})
+    return new Response(body, {
+      status: reply.status,
+      headers: { 'Content-Type': 'application/json', ...reply.headers },
+    })
+  }
+
   const host: Host = {
     http,
+    fetch,
+    locals: async () => world.locals ?? LOCALS,
     clock,
     storage: {
       get: async key => structuredClone(stored[key]),
@@ -123,7 +167,7 @@ export function fakeOpenCode(world: World = {}) {
     versions: { plugin: '9.9.9', opencode: '2.6.4' },
   }
 
-  const core = createCore(host, world.token ?? TOKEN, { url: world.url })
+  const core = createCore(host, world.token ?? TOKEN, { url: world.url, remote: world.remote, models: world.models })
   return {
     core,
     clock,
@@ -133,7 +177,7 @@ export function fakeOpenCode(world: World = {}) {
     emitted,
     logs,
     sessions,
-    relays: () => received.filter(one => one.path === '/relay/text-generation/v1/messages'),
+    relays: () => received.filter(one => one.path.startsWith('/relay/text-generation/')),
     usages: () => received.filter(one => one.path.endsWith('/update-usage')),
     asks: () => emitted.filter((one): one is Extract<Emitted, { type: 'ask' }> => one.type === 'ask'),
     notices: () => emitted.filter(one => one.type === 'notice').map(one => (one as { text: string }).text),

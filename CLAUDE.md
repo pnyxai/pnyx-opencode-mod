@@ -27,8 +27,12 @@ An OpenCode plugin: PNYX recommends a model for each request and keeps a trace. 
 ## Secrets
 
 - Never put a real token in a file, a test or a log; tests use a fake one.
-- Every request that carries the token uses `redirect: "manual"`, through `send` in
-  `src/http.ts`.
+- Every request that carries the token uses `redirect: "manual"`: through `send` in
+  `src/http.ts`, or `askRemote` in `src/remote.ts` in remote mode, which needs the answer
+  as a stream.
+- In remote mode the provider's own request goes to PNYX: only the PNYX token goes with
+  it, never the provider's headers or key (`askRemote`, tested in unit tests and
+  `bun run e2e:remote`).
 - The token never goes in an `opencode.json` as is: `{env:PNYX_TOKEN}` or `{file:…}`.
 - A relay call writes a trace and can cost money: run real ones on purpose only. The
   tests and `bun run e2e` only talk to the stub on 127.0.0.1.
@@ -43,11 +47,13 @@ bun run typecheck
 ```
 ```bash
 OPENCODE_BIN=/path/to/opencode bun run e2e
+OPENCODE_BIN=/path/to/opencode bun run e2e:remote
 ```
 
 1. `bun test` and `bun run typecheck` after every change.
-2. `bun run e2e` before a release, and after any change to the hooks or the events: it
-   runs the real OpenCode 2.6.4 service with a fake provider and the stub.
+2. `bun run e2e` and `bun run e2e:remote` before a release, and after any change to the
+   hooks or the events: they run the real OpenCode 2.6.4 service with a fake provider and
+   the stub.
 3. For the TUI, run OpenCode in a terminal with the plugin in `plugins` (the folder
    path); saving a file reloads the plugin. A change to the band, a dialog or `/pnyx` is
    done when it works in a real TUI, not only when the unit tests pass.
