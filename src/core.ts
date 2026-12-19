@@ -1,0 +1,933 @@
+import type { Behavior, Change, Check, Family, ModelMap, Outcome, Relays, SessionState, Shared } from './types'
+import type { Connection, Http } from './http'
+import { checkHealth, fetchBalance, fetchModels, fetchScores } from './insights'
+import { candidatesOf, changeKey, EMPTY_MAP, FAMILIES, findChanges, proposeMap } from './map'
+import { nameOf, relay, reportUsage } from './trace'
+import type { Declared, Relayed, Stored, Tokens } from './trace'
+import { claudeModelIn, costOf, formatCost, ROW_MODELS } from './prices'
+
+export const HEALTH_EVERY_MS = 60_000
+/** How often the server checks whether a 429 pause is over. */
+export const TICK_MS = 5_000
+/** How long a model request waits for PNYX's recommendation. */
+export const WAIT_MS = 6_000
+/** How long a switch question waits for the user before the prompt goes on unchanged. */
+export const ASK_MS = 30_000
+/** How long the server waits for a TUI to say it shows the question; none: nobody to ask. */
+export const SEEN_MS = 2_000
+/** The longest pause after a 429: a daily limit can ask for hours, and a plan paid for meanwhile lifts it. */
+export const RETRY_MS = 15 * 60_000
+
+export const DEFAULT_URL = 'https://gateway.pnyxai.com'
+const DEFAULT_BEHAVIOR: Behavior = 'ask'
+/** Where the API key is set: OpenCode has no masked plugin setting, so it comes from the environment. */
+export const SET_TOKEN = 'set PNYX_TOKEN and restart OpenCode'
+const NO_TRACES = 'No traces will be recorded'
+/** PNYX's portal, where a user signs in to see the token and the balance */
+export const PORTAL = 'https://app.pnyxai.com'
+export const LABELS: Record<Family, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
+const BEHAVIORS: Record<Behavior, string> = {
+  observe: 'PNYX now only shows its recommendation: the model never changes.',
+  ask: 'PNYX now asks before switching to the recommended model.',
+  switch: 'PNYX now switches to the recommended model without asking.',
+}
+const CHANGE_BEHAVIOR = 'Use /pnyx mode observe, ask or switch.'
+
+export type Clock = {
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+  /** Runs `run` every `ms` until the returned function is called. */
+  every: (ms: number, run: () => void) => () => void
+}
+
+export type Storage = {
+  get: (key: string) => Promise<unknown>
+  set: (key: string, value: unknown) => Promise<void>
+  remove: (key: string) => Promise<void>
+}
+
+/** A model as OpenCode names it for one request. */
+export type ModelRef = { providerID: string; id: string; variant?: string }
+
+/** What the server part asks OpenCode for; `index.ts` builds it from the plugin context, tests from fakes. */
+export type Host = {
+  http: Http
+  clock: Clock
+  storage: Storage
+  /** The session's stored messages, as `ctx.session.context` gives them. */
+  conversation: (sessionID: string) => Promise<readonly Stored[]>
+  /** The session's parent, if it is a subagent's, and whether it has a model of its own. */
+  session: (sessionID: string) => Promise<{ parentID: string | null; hasModel: boolean }>
+  /** The ids of the models a provider offers. */
+  models: (providerID: string) => Promise<readonly string[]>
+  /** This location's project directory, which `/pnyx off project` keeps off. */
+  project: string
+  /** Tells every TUI something changed (`changed`), to ask a question (`ask`), or to pop a notice (`notice`). */
+  emit: (event: Emitted) => void
+  log: (message: string) => void
+  /** The plugin's version and OpenCode's, for the `User-Agent`. */
+  versions: { plugin: string; opencode: string }
+}
+
+export type Emitted =
+  | { type: 'changed'; sessionID: string | null }
+  | { type: 'ask'; id: string; sessionID: string; pick: string; from: string; until: number }
+  | { type: 'notice'; sessionID: string | null; text: string }
+
+/** One `experimental.model.resolve` of a request, as the hook gives it. */
+export type Resolve = { sessionID: string; kind: string; model: ModelRef }
+
+type Pressed = 'yes' | 'no'
+type Answered = { answer: Relayed; seconds: string }
+
+/** A relay waiting for its step, then the step it was made for. */
+type Pending = { relayed: Promise<Answered>; startedAt: number }
+type Step = Pending & { sessionID: string; model: string; started: number; firstToken: number | null }
+
+/** Everything the band, `/pnyx` and the setup dialogs show for one session. */
+export type Snapshot = {
+  version: string
+  url: string
+  keyState: 'Missing' | 'Rejected' | 'Set'
+  behavior: Behavior
+  line: Line
+  model: string | null
+  spent: string | null
+  lastRequest: Outcome | null
+  asking: { id: string; pick: string; from: string; until: number } | null
+  changes: string[]
+  /** The map PNYX proposes, while the first start waits for the user's answer. */
+  proposal: ModelMap | null
+  saved: ModelMap | null
+  /** Every model a row can map to, by name, while PNYX lists them. */
+  candidates: { supplier_string: string; model_name: string; live: boolean; max_model_len: number }[]
+  checkText: string
+  isOff: boolean
+}
+
+/**
+ * The band's first line: plain facts, then, once PNYX answers, the behavior and the
+ * balance; `color` paints the status.
+ */
+export type Line = {
+  facts: string[]
+  behavior?: Behavior
+  balance?: string
+  color?: 'green' | 'yellow' | 'red'
+  command?: string
+  portal?: true
+}
+
+const capitalized = (word: string) => word.charAt(0).toUpperCase() + word.slice(1)
+
+export const isBehavior = (word: string | undefined): word is Behavior => !!word && Object.hasOwn(BEHAVIORS, word)
+
+/** Why a URL is not one the token may go to, or null. */
+export function urlProblemOf(typed: string): string | null {
+  const url = typed.trim().replace(/\/+$/, '')
+  if (!/^https?:\/\/[^\s/]+(\/\S*)?$/.test(url)) return `"${typed.trim()}" is not a URL: it was not saved.`
+  // The token goes wherever this points: never in clear over the network, never to a host hidden after an `@`.
+  const isLocal = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(url)
+  if ((!url.startsWith('https://') && !isLocal) || /^https?:\/\/[^/]*@/.test(url)) {
+    return `"${typed.trim()}" was not saved: use an https:// URL with no user name (http:// only for localhost).`
+  }
+  return null
+}
+
+/** The row a model id belongs to, as `eu.anthropic.claude-opus-5-5` or `opus`. */
+export const familyOfModel = (model: string) => FAMILIES.find(family => model.includes(family))
+
+const labelOf = (family: Family | undefined, otherwise: string) => (family ? LABELS[family] : otherwise)
+
+export function describeCheck(check: Check): string {
+  switch (check.kind) {
+    case 'checking':
+      return 'checking'
+    case 'no-token':
+      return 'not checked, there is no token'
+    case 'ok':
+      return 'ok'
+    case 'invalid-token':
+      return check.reason
+    case 'no-balance':
+      return `no balance (${check.reason})`
+    case 'forbidden':
+      return 'this routing profile cannot read insights'
+    case 'unreachable':
+      return `unreachable (${check.reason})`
+    case 'rate-limited':
+      return 'rate limited'
+  }
+}
+
+export function describeMap(map: ModelMap): string {
+  return FAMILIES.map(family => `${LABELS[family]} → ${map[family]?.model_name ?? 'no trace'}`).join('\n')
+}
+
+function describeChange({ model_name, kind }: Change): string {
+  return kind === 'gone'
+    ? `${model_name} is gone from PNYX`
+    : `${model_name} stands for two Claude models, and PNYX can only answer with one`
+}
+
+/** A wait ahead, as the band says it: seconds, minutes or hours. */
+export function inTime(ms: number): string {
+  const seconds = Math.max(1, Math.ceil(ms / 1000))
+  if (seconds < 60) return `${seconds} s`
+  return seconds < 3600 ? `${Math.ceil(seconds / 60)} min` : `${Math.ceil(seconds / 3600)} h`
+}
+
+/** How long ago, as the band says it: seconds in steps of the tick, then minutes, then hours. */
+export function ago(ms: number): string {
+  const seconds = Math.floor(ms / 1000)
+  if (seconds < TICK_MS / 1000) return 'just now'
+  if (seconds < 60) return `${seconds} s ago`
+  return seconds < 3600 ? `${Math.floor(seconds / 60)} min ago` : `${Math.floor(seconds / 3600)} h ago`
+}
+
+export function routingLine(
+  { check, saved, changes, balance, down, behavior, limitedUntil }: Shared,
+  { off, stopped }: Pick<SessionState, 'off' | 'stopped'>,
+  now: number,
+): Line {
+  if (off === 'project') return { facts: ['Off for this project'], color: 'yellow', command: '/pnyx on project' }
+  if (off) return { facts: ['Off for this session'], color: 'yellow', command: '/pnyx on' }
+  if (stopped) return { facts: [`Stopped for this session (${stopped})`], color: 'red', portal: true }
+  if (limitedUntil !== null)
+    return { facts: [`Rate limited (retry in ${inTime(limitedUntil - now)})`], color: 'yellow', command: '/pnyx' }
+
+  switch (check.kind) {
+    case 'checking':
+      return { facts: ['Checking…'] }
+    case 'no-token':
+      return { facts: ['API key required'], color: 'red', command: SET_TOKEN }
+    case 'invalid-token':
+    case 'forbidden':
+      return { facts: [capitalized(describeCheck(check)), NO_TRACES], color: 'red', command: SET_TOKEN, portal: true }
+    case 'no-balance':
+      return { facts: [capitalized(describeCheck(check)), NO_TRACES], color: 'red', portal: true }
+    case 'unreachable':
+    case 'rate-limited':
+      return { facts: [capitalized(describeCheck(check))], color: 'yellow' }
+  }
+
+  const usd = Number(balance)
+  const isAllWell = !down && saved !== null && changes.length === 0
+
+  return {
+    facts: [down ? `Unreachable (${down})` : 'Connected', ...(saved ? [] : ['No model map, see /pnyx setup'])],
+    behavior,
+    // Four decimals: one relay costs about USD 0.0001, which two would never show.
+    ...(balance !== null && Number.isFinite(usd) && { balance: usd.toFixed(4) }),
+    color: isAllWell ? 'green' : 'yellow',
+  }
+}
+
+/** What the session's main requests cost and where they ran, as `$0.12 · Haiku 7 · Opus 3`; none before the first. */
+export function spentOf({ cost, requests }: SessionState['spend']): string | null {
+  const ran = FAMILIES.filter(family => requests[family])
+  if (ran.length === 0) return null
+  return [formatCost(cost), ...ran.map(family => `${LABELS[family]} ${requests[family]}`)].join(' · ')
+}
+
+/**
+ * The model of `provider` that runs `family`, so a request can move inside its provider:
+ * the id in use with its Claude part swapped, else the row's own id, else the first id
+ * that holds it; null when the provider has none.
+ */
+export function modelFor(family: Family, inUse: string, provider: readonly string[]): string | null {
+  const target = ROW_MODELS[family]
+  const current = claudeModelIn(inUse)
+  const swapped = current ? inUse.replace(current, target) : null
+  if (swapped && provider.includes(swapped)) return swapped
+  if (provider.includes(target)) return target
+  return [...provider].sort().find(id => claudeModelIn(id) === target) ?? null
+}
+
+const newSession = (): SessionState => ({
+  off: null,
+  spend: { cost: 0, requests: {} },
+  stopped: null,
+  isStopFinal: false,
+  relays: { recommended: 0, late: 0, failed: 0, lastError: null },
+  lastRequest: null,
+  prompt: 0,
+  decided: null,
+  asking: null,
+  moved: null,
+  model: null,
+})
+
+/** The server part's state and behavior, for every session of one OpenCode location. */
+export function createCore(host: Host, token: string, configured: { url?: string } = {}) {
+  const { clock } = host
+  // A URL from the plugin options stands in for the gateway's until one is set in /pnyx setup.
+  const defaultUrl =
+    configured.url && !urlProblemOf(configured.url) ? configured.url.trim().replace(/\/+$/, '') : DEFAULT_URL
+  if (configured.url && defaultUrl === DEFAULT_URL) host.log(urlProblemOf(configured.url)!)
+  const connection: Connection = {
+    url: defaultUrl,
+    token,
+    agent: `pnyx-opencode-mod/${host.versions.plugin} opencode/${host.versions.opencode}`,
+  }
+  const shared: Shared = {
+    check: { kind: 'checking' },
+    models: [],
+    saved: null,
+    changes: [],
+    balance: null,
+    down: null,
+    limitedUntil: null,
+    behavior: DEFAULT_BEHAVIOR,
+    url: defaultUrl,
+    proposal: null,
+  }
+  const sessions = new Map<string, SessionState>()
+  const parents = new Map<string, string | null>()
+  const pending = new Map<string, Pending>()
+  const steps = new Map<string, Step>()
+  /** Answers the open question of each session, while one is open. */
+  const answering = new Map<string, (pressed: Pressed) => void>()
+  const seen = new Map<string, () => void>()
+  let asked = 0
+  let stopTimers: (() => void)[] = []
+  let modelsTriedAt = -Infinity
+
+  const sessionOf = (sessionID: string) => {
+    let state = sessions.get(sessionID)
+    if (!state) sessions.set(sessionID, (state = newSession()))
+    return state
+  }
+  const changed = (sessionID: string | null = null) => host.emit({ type: 'changed', sessionID })
+
+  /** Whether a session is a subagent's, and its root, which names it to PNYX. */
+  async function parentOf(sessionID: string): Promise<string | null> {
+    if (!parents.has(sessionID)) parents.set(sessionID, (await host.session(sessionID)).parentID)
+    return parents.get(sessionID) ?? null
+  }
+  async function rootOf(sessionID: string): Promise<string> {
+    let id = sessionID
+    for (let parent = await parentOf(id); parent; parent = await parentOf(id)) id = parent
+    return id
+  }
+
+  async function checkSetup(): Promise<void> {
+    const saved = ((await host.storage.get('map')) as ModelMap | undefined) ?? null
+    const stored = (await host.storage.get('behavior')) as string | undefined
+    shared.behavior = isBehavior(stored) ? stored : DEFAULT_BEHAVIOR
+    shared.url = connection.url = (((await host.storage.get('url')) as string | undefined) ?? defaultUrl).replace(
+      /\/+$/,
+      '',
+    )
+    shared.saved = saved
+    shared.changes = []
+    shared.proposal = null
+
+    if (!connection.token) {
+      shared.check = { kind: 'no-token' }
+      shared.models = []
+      return changed()
+    }
+
+    const { check, models, balance } = await fetchModels(host.http, connection)
+    Object.assign(shared, { check, models, balance })
+    // A models read that PNYX answered means the token may call again.
+    if (check.kind === 'ok') shared.limitedUntil = null
+    if (check.kind === 'rate-limited') limit(check.ms)
+    if (check.kind === 'ok') {
+      if (saved) await noticeChanges(findChanges(saved, models))
+      else shared.proposal = proposeMap(models, await fetchScores(host.http, connection))
+    }
+    changed()
+  }
+
+  async function noticeChanges(changes: Change[]): Promise<void> {
+    const kept = ((await host.storage.get('kept')) as string[] | undefined) ?? []
+    const stillTrue = kept.filter(key => changes.some(one => changeKey(one) === key))
+    // A model that came back and goes away again is a new change.
+    if (stillTrue.length < kept.length) await host.storage.set('kept', stillTrue)
+    shared.changes = changes.filter(one => !stillTrue.includes(changeKey(one)))
+  }
+
+  async function saveMap(map: ModelMap): Promise<string | null> {
+    if (findChanges(map, shared.models).some(one => one.kind === 'repeated'))
+      return 'A PNYX model can stand for one Claude model only.'
+    await host.storage.set('map', map)
+    shared.saved = map
+    shared.proposal = null
+    await keepChanges()
+    return null
+  }
+
+  async function keepChanges(): Promise<void> {
+    await host.storage.set('kept', findChanges(shared.saved ?? EMPTY_MAP, shared.models).map(changeKey))
+    shared.changes = []
+    changed()
+  }
+
+  /** Keeps a URL typed in the setup for every session, or says why not, and checks PNYX there. */
+  async function setUrl(typed: string): Promise<string | null> {
+    const problem = urlProblemOf(typed)
+    if (problem) return problem
+    await host.storage.set('url', typed.trim().replace(/\/+$/, ''))
+    await checkSetup()
+    return null
+  }
+
+  async function setDefaults(): Promise<string> {
+    await host.storage.remove('url')
+    await host.storage.remove('behavior')
+    for (const state of sessions.values()) state.decided = null
+    const hadMap = (await host.storage.get('map')) !== undefined
+    await checkSetup()
+
+    const said = `PNYX defaults: URL ${defaultUrl}, mode ${capitalized(DEFAULT_BEHAVIOR)}`
+    if (!connection.token) return `${said}. The models stay as they are until the API key is set: ${SET_TOKEN}`
+    if (shared.check.kind !== 'ok')
+      return `${said}. The models stay as they are: PNYX is ${describeCheck(shared.check)}.`
+    if (!hadMap) return `${said}. PNYX proposes a model map: answer it with /pnyx setup.`
+    const proposal = proposeMap(shared.models, await fetchScores(host.http, connection))
+    if (!proposal) return `${said}. The models stay as they are: PNYX has none to propose.`
+    await saveMap(proposal)
+    return `${said}, the models PNYX proposes. The API key is unchanged.`
+  }
+
+  async function setBehavior(choice: string): Promise<string> {
+    if (!isBehavior(choice)) return `Unknown behavior "${choice}". ${CHANGE_BEHAVIOR}`
+    await host.storage.set('behavior', choice)
+    shared.behavior = choice
+    for (const state of sessions.values()) state.decided = null
+    changed()
+    return BEHAVIORS[choice]
+  }
+
+  /** Pauses every call to PNYX for `ms`, as a 429 asked, but never longer than `RETRY_MS`. */
+  function limit(ms: number): void {
+    shared.limitedUntil = clock.now() + Math.min(ms, RETRY_MS)
+    changed()
+  }
+
+  /**
+   * After a refusal, `/pnyx` asks PNYX again, so a token or a balance put right takes
+   * effect without a new session. Otherwise it only reads.
+   */
+  async function checkAgainIfRefused(sessionID: string): Promise<void> {
+    const state = sessionOf(sessionID)
+    const isRefused = ['invalid-token', 'no-balance', 'forbidden', 'unreachable', 'rate-limited'].includes(
+      shared.check.kind,
+    )
+    if (!isRefused && shared.limitedUntil === null && (!state.stopped || state.isStopFinal)) return
+    await checkSetup()
+    if (shared.check.kind === 'ok' && !state.isStopFinal) state.stopped = null
+    changed(sessionID)
+  }
+
+  const projectsOff = async () => ((await host.storage.get('projectsOff')) as string[] | undefined) ?? []
+
+  async function keepProjectOff(isOff: boolean): Promise<void> {
+    const others = (await projectsOff()).filter(one => one !== host.project)
+    await host.storage.set('projectsOff', isOff ? [...others, host.project] : others)
+  }
+
+  const folderOf = (project: string) => project.split(/[\\/]/).filter(Boolean).at(-1) ?? project
+
+  /** The models a request declares, or null when this session sends nothing. */
+  function declaredOf({ off, stopped }: SessionState): Declared[] | null {
+    const { check, saved, models, limitedUntil } = shared
+    if (off || stopped || limitedUntil !== null || !saved || (check.kind !== 'ok' && check.kind !== 'unreachable')) {
+      return null
+    }
+    const declared = FAMILIES.flatMap(family => {
+      const model = saved[family]
+      return model ? [{ family, model }] : []
+    }).filter(({ model }) => check.kind !== 'ok' || models.some(one => one.supplier_string === model.supplier_string))
+    return declared.length > 0 ? declared : null
+  }
+
+  const familyOfTag = (tag: string) => FAMILIES.find(one => shared.saved?.[one] && nameOf(shared.saved[one]!) === tag)
+
+  async function count(state: SessionState, what: keyof Omit<Relays, 'lastError'> | null, error?: string) {
+    state.relays = {
+      ...state.relays,
+      ...(what && { [what]: state.relays[what] + 1 }),
+      lastError: error ?? state.relays.lastError,
+    }
+  }
+
+  /**
+   * Shows one request's outcome in the band until the next one. Only what changed behind
+   * the user's back also gets a notice: ⇄ a switch made without asking, ▲ PNYX stopped.
+   */
+  function decided(sessionID: string, outcome: Omit<Outcome, 'at'>, notify?: '⇄' | '▲'): void {
+    const latency = outcome.seconds === null ? '' : ` · ${outcome.seconds} s`
+    if (notify) host.emit({ type: 'notice', sessionID, text: `${notify} ${outcome.text}${latency}` })
+    sessionOf(sessionID).lastRequest = { ...outcome, at: clock.now() }
+    changed(sessionID)
+  }
+
+  /** Counts what PNYX answered and shows any answer that decides nothing. */
+  async function record(sessionID: string, relayed: Relayed, isLate: boolean, seconds: string): Promise<void> {
+    const state = sessionOf(sessionID)
+    const failed = isLate ? null : 'failed'
+
+    switch (relayed.kind) {
+      case 'recommended': {
+        const family = relayed.tag ? familyOfTag(relayed.tag) : undefined
+        const pick = family ? LABELS[family] : relayed.tag
+        if (relayed.balance !== null) shared.balance = relayed.balance
+        if (isLate)
+          return decided(sessionID, { text: `Recommended ${pick ?? 'nothing'} too late · request unchanged`, seconds })
+        return count(state, 'recommended')
+      }
+      case 'too-large':
+        decided(sessionID, { text: 'Skipped: the conversation is over 4 MB', seconds: null })
+        return count(state, failed, 'a request over 4 MB was not sent')
+      case 'stopped':
+        decided(sessionID, { text: `Stopped for this session (${relayed.message})`, seconds }, '▲')
+        state.stopped = relayed.message
+        state.isStopFinal = relayed.isFinal
+        // A refused token or balance refuses every session: the next ones start refused, as after a start check.
+        if (relayed.status === 401) shared.check = { kind: 'invalid-token', reason: relayed.message }
+        if (relayed.status === 402) shared.check = { kind: 'no-balance', reason: relayed.message }
+        return count(state, failed, relayed.message)
+      case 'rate-limited':
+        decided(sessionID, { text: 'Rate limited by PNYX · request unchanged', seconds })
+        return limit(relayed.ms)
+      case 'failed':
+        decided(sessionID, { text: `Failed (${relayed.message}) · request unchanged`, seconds })
+        return count(state, failed, relayed.message)
+    }
+  }
+
+  /**
+   * Asks the session's TUI whether this prompt moves to `pick`. The request waits for the
+   * answer; a question left open closes after ASK_MS and keeps the model, and one that no
+   * TUI shows within SEEN_MS is not asked at all.
+   */
+  async function askSwitch(sessionID: string, pick: Family, from: string): Promise<Pressed | 'unanswered' | 'nobody'> {
+    const state = sessionOf(sessionID)
+    const id = `ask-${++asked}`
+    const until = clock.now() + ASK_MS
+    const isSeen = new Promise<true>(resolve => seen.set(id, () => resolve(true)))
+    const pressed = new Promise<Pressed>(resolve => answering.set(id, resolve))
+    state.asking = { id, sessionID, pick, from, until }
+    host.emit({ type: 'ask', id, sessionID, pick: LABELS[pick], from, until })
+    changed(sessionID)
+    try {
+      if (!(await Promise.race([isSeen, clock.sleep(SEEN_MS).then(() => false)]))) return 'nobody'
+      const answer = await Promise.race([pressed, clock.sleep(until - clock.now()).then(() => null)])
+      return answer ?? 'unanswered'
+    } finally {
+      answering.delete(id)
+      seen.delete(id)
+      state.asking = null
+      changed(sessionID)
+    }
+  }
+
+  /**
+   * The model this prompt goes on with, by the user's behavior; null keeps the one in use.
+   * Decided once per prompt: the first answer holds for its other requests, since every
+   * change of model pays a cache write. A late answer decides nothing.
+   */
+  async function chooseModel(sessionID: string, model: ModelRef, first: Answered | null): Promise<string | null> {
+    if (first?.answer.kind !== 'recommended') return null
+    const { answer, seconds } = first
+    const target = answer.tag ? familyOfTag(answer.tag) : undefined
+
+    if (!answer.tag || !target) {
+      const text = answer.tag ? `Recommends ${answer.tag}, which is not in your map` : 'Gave no recommendation'
+      decided(sessionID, { text: `${text} · request unchanged`, seconds })
+      return null
+    }
+
+    const inUse = familyOfModel(model.id)
+    const pick = LABELS[target]
+    const from = labelOf(inUse, model.id)
+
+    if (target === inUse) {
+      decided(sessionID, { text: `Confirms ${pick}`, seconds })
+      return null
+    }
+    if (shared.behavior === 'observe') {
+      decided(sessionID, { text: `Recommends ${pick}`, seconds })
+      return null
+    }
+    const id = modelFor(target, model.id, await host.models(model.providerID))
+    if (!id) {
+      decided(sessionID, {
+        text: `Recommends ${pick}, which ${model.providerID} does not offer · kept ${from}`,
+        seconds,
+      })
+      return null
+    }
+    const answered = shared.behavior === 'switch' ? 'yes' : await askSwitch(sessionID, target, from)
+    if (answered === 'yes') {
+      decided(
+        sessionID,
+        { text: `Switched ${from} → ${pick}`, seconds },
+        shared.behavior === 'switch' ? '⇄' : undefined,
+      )
+      return id
+    }
+    const why = { no: '', unanswered: ', ignored', nobody: ', nobody to ask' }[answered]
+    decided(sessionID, { text: `Recommends ${pick} · kept ${from}${why}`, seconds })
+    return null
+  }
+
+  /**
+   * One model request of the agent loop, before OpenCode builds it: relays the conversation
+   * and, on the first request of a prompt, decides its model. Returns the model the request
+   * goes on with.
+   */
+  async function resolve({ sessionID, kind, model }: Resolve): Promise<ModelRef> {
+    // Titles, compactions and `generate` are OpenCode's own requests, not the conversation's.
+    if (kind !== 'primary') return model
+    await meet(sessionID)
+    const state = sessionOf(sessionID)
+    const isSubagent = (await parentOf(sessionID)) !== null
+    const isPromptStart = state.decided?.prompt !== state.prompt
+
+    // A session with no model of its own runs on its last step's model: undo the mod's own move.
+    if (isPromptStart && state.moved && model.id === state.moved.to && !(await host.session(sessionID)).hasModel) {
+      model = { ...model, id: state.moved.from }
+    }
+    if (isPromptStart) state.moved = null
+
+    const apply = (id: string | null): ModelRef => {
+      if (!id || id === model.id) return model
+      state.moved ??= { from: model.id, to: id }
+      return { providerID: model.providerID, id }
+    }
+
+    const declared = declaredOf(state)
+    // A prompt PNYX can no longer answer keeps the model its first answer chose.
+    if (!declared) {
+      if (isPromptStart) state.decided = { prompt: state.prompt, model: null }
+      return apply(state.decided?.model ?? null)
+    }
+
+    const startedAt = clock.now()
+    let isLate = false
+    const relayed = (async (): Promise<Relayed> => {
+      const messages = await host.conversation(sessionID)
+      return relay(host.http, connection, declared, messages, await rootOf(sessionID))
+    })()
+      .catch((error): Relayed => ({ kind: 'failed', message: String(error).replaceAll(token || '\0', '[token]') }))
+      .then(async (answer): Promise<Answered> => {
+        const seconds = ((clock.now() - startedAt) / 1000).toFixed(1)
+        await record(sessionID, answer, isLate, seconds)
+        return { answer, seconds }
+      })
+    pending.set(sessionID, { relayed, startedAt })
+
+    // Only the prompt's first answer decides; a later step keeps that and is traced in the background.
+    // A subagent's session is traced the same way, never waits and never decides.
+    if (!isPromptStart) return apply(state.decided?.model ?? null)
+    if (isSubagent) {
+      state.decided = { prompt: state.prompt, model: null }
+      return model
+    }
+
+    const first = await Promise.race([relayed, clock.sleep(WAIT_MS).then(() => null)])
+    if (first === null) {
+      isLate = true
+      decided(sessionID, { text: `No answer within ${WAIT_MS / 1000} s · request unchanged`, seconds: null })
+      await count(state, 'late')
+    }
+    const id = await chooseModel(sessionID, model, first)
+    state.decided = { prompt: state.prompt, model: id }
+    return apply(id)
+  }
+
+  /** `experimental.step`: a step with `first` opens a new prompt in its session. */
+  function step(sessionID: string, first: boolean): void {
+    const state = sessionOf(sessionID)
+    if (first) state.prompt++
+  }
+
+  /** `session.step.started`: the request the last relay of its session was made for. */
+  function stepStarted(sessionID: string, messageID: string, model: string, started: number): void {
+    const relayed = pending.get(sessionID)
+    pending.delete(sessionID)
+    if (relayed) steps.set(messageID, { ...relayed, sessionID, model, started, firstToken: null })
+    else
+      steps.set(messageID, {
+        relayed: Promise.resolve(NOTHING),
+        startedAt: started,
+        sessionID,
+        model,
+        started,
+        firstToken: null,
+      })
+    sessionOf(sessionID).model = model
+  }
+
+  function firstToken(messageID: string, at: number): void {
+    const step = steps.get(messageID)
+    if (step) step.firstToken ??= at
+  }
+
+  /** `session.step.ended` or `session.step.failed`: the spend, and the trace's usage. */
+  async function stepEnded(messageID: string, tokens: Tokens | null, at: number, isDone: boolean): Promise<void> {
+    const step = steps.get(messageID)
+    if (!step) return
+    steps.delete(messageID)
+    const state = sessionOf(step.sessionID)
+    if (isDone && tokens && (await parentOf(step.sessionID)) === null) addSpend(state, step.model, tokens)
+
+    const { answer } = await step.relayed
+    if (answer.kind !== 'recommended') return
+    const error = await reportUsage(host.http, connection, answer.traceId, {
+      tokens: isDone ? tokens : null,
+      firstTokenMs: step.firstToken === null ? -1 : step.firstToken - step.started,
+      totalMs: at - step.started,
+    })
+    if (typeof error === 'object' && error) limit(error.retryMs)
+    else if (error) await count(state, 'failed', `usage update: ${error}`)
+    changed(step.sessionID)
+  }
+
+  /**
+   * Adds one main request to the session's spend, priced at the model that answered it; a
+   * model the mod has no price for is priced as the newest of its row, and one of no row is left out.
+   */
+  function addSpend(state: SessionState, model: string, tokens: Tokens): void {
+    const ran = familyOfModel(model)
+    if (!ran) return
+    const cost = costOf(claudeModelIn(model) ?? ROW_MODELS[ran], {
+      input_tokens: tokens.input,
+      output_tokens: tokens.output,
+      cache_read_input_tokens: tokens.cache.read,
+      cache_creation_input_tokens: tokens.cache.write,
+    })
+    state.spend = {
+      cost: state.spend.cost + cost,
+      requests: { ...state.spend.requests, [ran]: (state.spend.requests[ran] ?? 0) + 1 },
+    }
+    changed()
+  }
+
+  const known = new Map<string, Promise<void>>()
+
+  /** A session seen for the first time: off from the start when its project is kept off; a subagent's follows its parent. */
+  function meet(sessionID: string): Promise<void> {
+    let met = known.get(sessionID)
+    if (!met) {
+      met = (async () => {
+        const parentID = await parentOf(sessionID)
+        const state = sessionOf(sessionID)
+        if (parentID) {
+          await meet(parentID)
+          state.off = sessionOf(parentID).off
+        } else if ((await projectsOff()).includes(host.project)) state.off = 'project'
+      })()
+      known.set(sessionID, met)
+    }
+    return met
+  }
+
+  /** `session.created`: each new top-level session checks PNYX again, as each Claude Code session did at its start. */
+  async function sessionCreated(sessionID: string, parentID: string | null): Promise<void> {
+    if (!parents.has(sessionID)) parents.set(sessionID, parentID)
+    await meet(sessionID)
+    changed(sessionID)
+    if (!parentID) await checkSetup()
+  }
+
+  function press(id: string, pressed: Pressed): void {
+    answering.get(id)?.(pressed)
+  }
+
+  function snapshot(sessionID: string | null): Snapshot {
+    const state = sessionID ? sessionOf(sessionID) : newSession()
+    const now = clock.now()
+    const line = routingLine(shared, state, now)
+    const candidates = candidatesOf(shared.models)
+      .sort((a, b) => a.model_name.localeCompare(b.model_name))
+      .map(({ supplier_string, model_name, live, max_model_len }) => ({
+        supplier_string,
+        model_name,
+        live,
+        max_model_len,
+      }))
+    return {
+      version: host.versions.plugin,
+      url: shared.url,
+      keyState: !token
+        ? 'Missing'
+        : shared.check.kind === 'invalid-token' || shared.check.kind === 'forbidden'
+          ? 'Rejected'
+          : 'Set',
+      behavior: shared.behavior,
+      line,
+      model: state.model,
+      spent: state.off || line.portal ? null : spentOf(state.spend),
+      lastRequest: state.lastRequest,
+      asking: state.asking && {
+        id: state.asking.id,
+        pick: LABELS[state.asking.pick],
+        from: state.asking.from,
+        until: state.asking.until,
+      },
+      changes: shared.changes.map(describeChange),
+      proposal: state.off ? null : shared.proposal,
+      saved: shared.saved,
+      candidates,
+      checkText: describeCheck(shared.check),
+      isOff: state.off !== null,
+    }
+  }
+
+  /** `/pnyx`: the band's own words, one fact a line, each missing piece with what to do. */
+  async function describeStatus(sessionID: string): Promise<string> {
+    const state = sessionOf(sessionID)
+    const { facts, balance, command, portal } = routingLine(shared, state, clock.now())
+    const { keyState } = snapshot(sessionID)
+    const last = state.lastRequest
+    const spent = spentOf(state.spend)
+    return [
+      `PNYX v${host.versions.plugin} · ${connection.url}`,
+      ['Status: ' + facts.join(' · '), ...(command ? [command] : []), ...(portal ? [PORTAL] : [])].join(' · '),
+      `API key: ${keyState}${keyState === 'Set' ? '' : ` · ${SET_TOKEN}`}`,
+      `Mode: ${capitalized(shared.behavior)}`,
+      ...(balance ? [`Balance: $${balance}`] : []),
+      ...(shared.saved ? [] : ['Models: none yet · /pnyx setup']),
+      `Requests: ${state.relays.recommended} recommended · ${state.relays.late} late · ${state.relays.failed} failed`,
+      ...(last
+        ? [
+            [
+              `Last: ${last.text}`,
+              ...(last.seconds !== null ? [`${last.seconds} s`] : []),
+              ago(clock.now() - last.at),
+            ].join(' · '),
+          ]
+        : []),
+      ...(spent ? [`Spent: ${spent} (list prices)`] : []),
+      ...(state.relays.lastError ? [`Last error: ${state.relays.lastError}`] : []),
+      '/pnyx setup · /pnyx models · /pnyx balance',
+    ].join('\n')
+  }
+
+  async function describeBalance(): Promise<string> {
+    if (!connection.token) return `PNYX balance not read: there is no token. To set it, ${SET_TOKEN}.`
+    const balance = await fetchBalance(host.http, connection)
+    const usd = (value: number) => value.toFixed(4)
+    switch (balance.kind) {
+      case 'read':
+        return `PNYX balance: USD ${usd(balance.total)} (plan ${usd(balance.plan)}, credit ${usd(balance.credit)}) · ${PORTAL}`
+      case 'refused':
+        return `PNYX balance not read: ${balance.reason} · ${PORTAL}`
+      case 'busy':
+        return `PNYX balance not read: ${balance.reason}, try again in a moment`
+      case 'failed':
+        return `Could not read the PNYX balance (${balance.reason})`
+    }
+  }
+
+  function describeModels(): string {
+    if (!shared.saved) return 'No PNYX models chosen yet. Choose them with /pnyx setup'
+    return `PNYX models, for each Claude model:\n${describeMap(shared.saved)}\nChange them with /pnyx setup`
+  }
+
+  /** `/pnyx …` as typed; the TUI opens its own dialogs for `setup` and a bare `mode`. */
+  async function command(sessionID: string, args: string): Promise<string> {
+    const [word = '', choice] = args.trim().split(/\s+/)
+    const state = sessionOf(sessionID)
+    switch (word) {
+      case 'models':
+        return describeModels()
+      case 'balance':
+        return describeBalance()
+      case 'mode':
+        return choice ? setBehavior(choice) : `Mode: ${shared.behavior}. ${CHANGE_BEHAVIOR}`
+      case 'setup':
+        return choice === 'defaults' ? setDefaults() : 'Open the PNYX setup with /pnyx setup in the TUI.'
+      case 'off':
+        if (choice === 'project') {
+          await keepProjectOff(true)
+          state.off = 'project'
+          changed(sessionID)
+          return `PNYX is off for ${folderOf(host.project)}, now and in later sessions. /pnyx on project undoes it.`
+        }
+        state.off = 'session'
+        changed(sessionID)
+        return 'PNYX is off for this session: no conversation goes to PNYX. /pnyx on sends again.'
+      case 'on': {
+        if (choice === 'project') await keepProjectOff(false)
+        state.off = null
+        await checkAgainIfRefused(sessionID)
+        changed(sessionID)
+        if (choice === 'project') return `PNYX is on again for ${folderOf(host.project)}.`
+        return (await projectsOff()).includes(host.project)
+          ? `PNYX is on for this session; ${folderOf(host.project)} stays off for later ones.`
+          : 'PNYX is on for this session.'
+      }
+      default:
+        await checkAgainIfRefused(sessionID)
+        return describeStatus(sessionID)
+    }
+  }
+
+  /** Checks PNYX, then its health every minute, and ends a 429 pause when it is over. */
+  async function start(): Promise<void> {
+    stopTimers.forEach(stop => stop())
+    modelsTriedAt = -Infinity
+    stopTimers = [
+      clock.every(TICK_MS, () => {
+        if (shared.limitedUntil === null || clock.now() < shared.limitedUntil) return
+        shared.limitedUntil = null
+        changed()
+        if (shared.check.kind === 'rate-limited') void checkSetup().catch(error => host.log(`check: ${error}`))
+      }),
+    ]
+    if (connection.token) {
+      stopTimers.push(
+        clock.every(HEALTH_EVERY_MS, () => {
+          void (async () => {
+            // Only /healthz, which carries no token: every call with the token counts against its limit.
+            const down = await checkHealth(host.http, connection)
+            if (down !== shared.down) changed()
+            shared.down = down
+            // A start check that found PNYX unreachable reads the models again once PNYX answers, at most every RETRY_MS.
+            const now = clock.now()
+            if (!down && shared.check.kind === 'unreachable' && now - modelsTriedAt >= RETRY_MS) {
+              modelsTriedAt = now
+              await checkSetup()
+            }
+          })().catch(error => host.log(`health check failed: ${error}`))
+        }),
+      )
+    }
+    await checkSetup()
+  }
+
+  return {
+    start,
+    stop: () => stopTimers.forEach(stop => stop()),
+    resolve,
+    step,
+    stepStarted,
+    firstToken,
+    stepEnded,
+    sessionCreated,
+    snapshot,
+    command,
+    setUrl,
+    saveMap,
+    setBehavior,
+    keepChanges,
+    notNow: () => {
+      shared.proposal = null
+      changed()
+    },
+    press,
+    seen: (id: string) => seen.get(id)?.(),
+    /** For tests: the state of the plugin and of one session. */
+    inspect: (sessionID: string) => ({ shared, session: sessionOf(sessionID) }),
+  }
+}
+
+export type Core = ReturnType<typeof createCore>
+
+const NOTHING: Answered = { answer: { kind: 'failed', message: 'not relayed' }, seconds: '0.0' }

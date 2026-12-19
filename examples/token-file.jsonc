@@ -1,0 +1,11 @@
+// ~/.config/opencode/opencode.jsonc: the token read from a file only you can read
+// (chmod 600 ~/.pnyx-token), for a desktop app that does not inherit your shell's variables.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/pnyx-opencode-mod",
+      "options": { "token": "{file:~/.pnyx-token}" }
+    }
+  ]
+}

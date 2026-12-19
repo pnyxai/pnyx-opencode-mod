@@ -1,0 +1,6 @@
+// <project>/opencode.jsonc: this project never loads PNYX, whatever the global config says.
+// For a project kept off only now and then, /pnyx off project does the same from the TUI.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["-pnyx"]
+}

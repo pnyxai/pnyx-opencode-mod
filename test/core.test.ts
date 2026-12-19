@@ -1,0 +1,669 @@
+import { describe, expect, test } from 'bun:test'
+
+import { ASK_MS, HEALTH_EVERY_MS, modelFor, RETRY_MS, SEEN_MS, WAIT_MS } from '../src/core'
+import { proposeMap } from '../src/map'
+import { MODELS, SCORES } from './fixtures'
+import { recommends } from './gateway-stub'
+import { fakeOpenCode, flush, resolveOn, TOKEN } from './harness'
+import type { Fake, World } from './harness'
+
+const MAP = proposeMap(MODELS, SCORES)!
+/** What each row of MAP is called in a recommendation. */
+const TAG = {
+  haiku: MAP.haiku!.supplier_string.replace('external_', ''),
+  sonnet: MAP.sonnet!.supplier_string.replace('external_', ''),
+  opus: MAP.opus!.supplier_string.replace('external_', ''),
+  fable: MAP.fable!.supplier_string.replace('external_', ''),
+}
+const READY: World = { stored: { map: MAP } }
+
+async function started(world: World = READY): Promise<Fake> {
+  const fake = fakeOpenCode(world)
+  await fake.core.start()
+  return fake
+}
+
+const withMode = (behavior: string, world: World = READY): World => ({
+  ...world,
+  stored: { ...world.stored, behavior },
+})
+
+describe('the start check', () => {
+  test('with no token, PNYX is never called and the band asks for one', async () => {
+    const fake = await started({ ...READY, token: '' })
+    expect(fake.received).toEqual([])
+    expect(fake.core.snapshot('ses_main').line).toEqual({
+      facts: ['API key required'],
+      color: 'red',
+      command: 'set PNYX_TOKEN and restart OpenCode',
+    })
+    expect(await resolveOn(fake)).toEqual({ providerID: 'anthropic', id: 'claude-opus-5-5' })
+    expect(fake.received).toEqual([])
+  })
+
+  test('with a token and a map, the band says Connected, the mode and the balance', async () => {
+    const fake = await started()
+    expect(fake.core.snapshot('ses_main').line).toEqual({
+      facts: ['Connected'],
+      behavior: 'ask',
+      balance: '24.9600',
+      color: 'green',
+    })
+    expect(fake.received[0]!.headers['user-agent']).toBe('pnyx-opencode-mod/9.9.9 opencode/2.6.4')
+  })
+
+  test('with no map, PNYX proposes one from its ranking, and nothing is relayed until it is saved', async () => {
+    const fake = await started({})
+    const snapshot = fake.core.snapshot('ses_main')
+    expect(snapshot.proposal).toEqual(MAP)
+    expect(snapshot.line.facts).toEqual(['Connected', 'No model map, see /pnyx setup'])
+    await resolveOn(fake)
+    expect(fake.relays()).toEqual([])
+
+    expect(await fake.core.saveMap(MAP)).toBeNull()
+    expect(fake.stored.map).toEqual(MAP)
+    expect(fake.core.snapshot('ses_main').proposal).toBeNull()
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(1)
+  })
+
+  test('a session kept off is not offered the first map', async () => {
+    const fake = await started({ stored: { projectsOff: ['/home/me/my-app'] } })
+    await fake.core.sessionCreated('ses_main', null)
+    expect(fake.core.snapshot('ses_main').proposal).toBeNull()
+  })
+
+  test('"Not now" saves nothing, and the next session offers the map again', async () => {
+    const fake = await started({})
+    fake.core.notNow()
+    expect(fake.core.snapshot('ses_main').proposal).toBeNull()
+    expect(fake.stored.map).toBeUndefined()
+    await fake.core.sessionCreated('ses_two', null)
+    expect(fake.core.snapshot('ses_two').proposal).not.toBeNull()
+  })
+
+  test('a map with one model in two rows is not saved', async () => {
+    const fake = await started({})
+    expect(await fake.core.saveMap({ ...MAP, opus: MAP.fable })).toBe(
+      'A PNYX model can stand for one Claude model only.',
+    )
+    expect(fake.stored.map).toBeUndefined()
+  })
+
+  for (const [status, body, line] of [
+    [401, { message: 'token expired' }, ['Token expired', 'No traces will be recorded']],
+    [402, { message: 'insufficient budget' }, ['No balance (insufficient budget)', 'No traces will be recorded']],
+    [403, {}, ['This routing profile cannot read insights', 'No traces will be recorded']],
+  ] as const) {
+    test(`a start check answered ${status} shows PNYX's reason and relays nothing`, async () => {
+      const fake = await started({ ...READY, routes: { models: { status, body } } })
+      expect(fake.core.snapshot('ses_main').line.facts).toEqual([...line])
+      expect(fake.core.snapshot('ses_main').line.portal).toBe(true)
+      await resolveOn(fake)
+      expect(fake.relays()).toEqual([])
+    })
+  }
+
+  test('an unreachable PNYX at start still relays with the saved map', async () => {
+    const fake = await started({ ...READY, routes: { models: { status: 503 } } })
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Unreachable (HTTP 503)'])
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(1)
+  })
+
+  test('a mapped model gone from PNYX is a change to answer, and "Keep as is" silences it', async () => {
+    const gone = { ...MAP, fable: { model_name: 'old/model', supplier_string: 'external_old', max_model_len: 1000 } }
+    const fake = await started({ stored: { map: gone } })
+    expect(fake.core.snapshot('ses_main').changes).toEqual(['old/model is gone from PNYX'])
+    await fake.core.keepChanges()
+    expect(fake.core.snapshot('ses_main').changes).toEqual([])
+    await fake.core.sessionCreated('ses_two', null)
+    expect(fake.core.snapshot('ses_two').changes).toEqual([])
+  })
+
+  test('only /healthz goes out every minute, with no token', async () => {
+    const fake = await started()
+    const before = fake.received.length
+    await fake.clock.advance(HEALTH_EVERY_MS * 3)
+    const after = fake.received.slice(before)
+    expect(after.map(one => one.path)).toEqual(['/healthz', '/healthz', '/healthz'])
+    expect(after.every(one => one.headers['authorization'] === undefined)).toBe(true)
+  })
+
+  test('a failing /healthz shows Unreachable, and the next 200 clears it', async () => {
+    const fake = await started()
+    fake.routes.healthz = { status: 500 }
+    await fake.clock.advance(HEALTH_EVERY_MS)
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Unreachable (HTTP 500)'])
+    fake.routes.healthz = { status: 200 }
+    await fake.clock.advance(HEALTH_EVERY_MS)
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Connected'])
+  })
+})
+
+describe('one relay per model request', () => {
+  test("titles, compactions and generate are OpenCode's own requests and are not relayed", async () => {
+    const fake = await started()
+    for (const kind of ['title', 'compaction', 'generate']) {
+      await fake.core.resolve({
+        sessionID: 'ses_main',
+        kind,
+        model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+      })
+    }
+    expect(fake.relays()).toEqual([])
+  })
+
+  test('the relay declares the mapped rows and names the session', async () => {
+    const fake = await started()
+    await resolveOn(fake)
+    const [sent] = fake.relays()
+    expect(sent!.headers['authorization']).toBe(`Bearer ${TOKEN}`)
+    expect(sent!.headers['x-claude-code-session-id']).toBe('ses_main')
+    expect(sent!.headers['pnyx-supplier-allow']).toBe(Object.values(TAG).join(','))
+    expect(JSON.parse(sent!.body).messages).toEqual([{ role: 'user', content: 'What colour is a ripe banana?' }])
+  })
+
+  test('a declared model gone from PNYX is left out of the header', async () => {
+    const gone = { ...MAP, fable: { model_name: 'old/model', supplier_string: 'external_old', max_model_len: 1000 } }
+    const fake = await started({ stored: { map: gone } })
+    await resolveOn(fake)
+    expect(fake.relays()[0]!.headers['pnyx-supplier-allow']).toBe([TAG.haiku, TAG.sonnet, TAG.opus].join(','))
+  })
+
+  test("a prompt's later steps keep its decision, do not wait, and are relayed in the background", async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-haiku-5-5')
+
+    fake.routes.relay = { ...recommends(TAG.fable), delayMs: 60_000 }
+    let settled = false
+    const later = fake.core.resolve({
+      sessionID: 'ses_main',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-haiku-5-5' },
+    })
+    void later.then(() => (settled = true))
+    fake.core.step('ses_main', false)
+    await flush()
+    expect(settled).toBe(true)
+    expect((await later).id).toBe('claude-haiku-5-5')
+    expect(fake.relays()).toHaveLength(2)
+  })
+
+  test('a subagent is traced under its root session, never waits and never decides', async () => {
+    const fake = await started({ ...withMode('switch'), sessions: { ses_child: { parentID: 'ses_main' } } })
+    fake.routes.relay = { ...recommends(TAG.haiku), delayMs: 60_000 }
+    let settled = false
+    const resolved = fake.core.resolve({
+      sessionID: 'ses_child',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+    })
+    void resolved.then(() => (settled = true))
+    fake.core.step('ses_child', true)
+    await flush()
+    expect(settled).toBe(true)
+    expect((await resolved).id).toBe('claude-opus-5-5')
+    expect(fake.relays()[0]!.headers['x-claude-code-session-id']).toBe('ses_main')
+  })
+
+  test('the first request waits at most 6 s, then goes on unchanged and is counted as late', async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = { ...recommends(TAG.haiku), delayMs: WAIT_MS + 1000 }
+    const model = await resolveOn(fake, { waitMs: WAIT_MS })
+    expect(model.id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('No answer within 6 s · request unchanged')
+    await fake.clock.advance(2000)
+    expect(fake.last()).toBe('Recommended Haiku too late · request unchanged')
+    expect(fake.core.inspect('ses_main').session.relays).toMatchObject({ late: 1, failed: 0 })
+  })
+
+  test('a body over 4 MiB is not sent and is counted as failed', async () => {
+    const fake = await started({
+      ...READY,
+      sessions: { ses_main: { messages: [{ type: 'user', text: 'x'.repeat(5 << 20) }] } },
+    })
+    await resolveOn(fake)
+    expect(fake.relays()).toEqual([])
+    expect(fake.last()).toBe('Skipped: the conversation is over 4 MB')
+    expect(fake.core.inspect('ses_main').session.relays.failed).toBe(1)
+  })
+})
+
+describe('what each mode does with a recommendation', () => {
+  test('the row in use is confirmed in every mode', async () => {
+    for (const mode of ['observe', 'ask', 'switch']) {
+      const fake = await started(withMode(mode))
+      fake.routes.relay = recommends(TAG.opus)
+      expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
+      expect(fake.last()).toBe('Confirms Opus')
+      expect(fake.asks()).toEqual([])
+    }
+  })
+
+  test('observe only shows another row', async () => {
+    const fake = await started(withMode('observe'))
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Recommends Haiku')
+  })
+
+  test('switch moves the request inside its provider, with a notice', async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends(TAG.haiku)
+    expect(await resolveOn(fake)).toEqual({ providerID: 'anthropic', id: 'claude-haiku-5-5' })
+    expect(fake.last()).toBe('Switched Opus → Haiku')
+    expect(fake.notices()).toEqual(['⇄ Switched Opus → Haiku · 0.0 s'])
+  })
+
+  test('switch keeps a provider prefix such as a Bedrock region', async () => {
+    const fake = await started({
+      ...withMode('switch'),
+      providers: {
+        'amazon-bedrock': [
+          'eu.anthropic.claude-haiku-5-5',
+          'eu.anthropic.claude-opus-5-5',
+          'anthropic.claude-haiku-5-5',
+        ],
+      },
+    })
+    fake.routes.relay = recommends(TAG.haiku)
+    const model = await resolveOn(fake, { providerID: 'amazon-bedrock', model: 'eu.anthropic.claude-opus-5-5' })
+    expect(model).toEqual({ providerID: 'amazon-bedrock', id: 'eu.anthropic.claude-haiku-5-5' })
+  })
+
+  test('a row the provider does not offer keeps the model', async () => {
+    const fake = await started({ ...withMode('switch'), providers: { anthropic: ['claude-opus-5-5'] } })
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Recommends Haiku, which anthropic does not offer · kept Opus')
+  })
+
+  test('a recommendation not in the map, or none, leaves the request alone', async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends('someone-else')
+    expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Recommends someone-else, which is not in your map · request unchanged')
+    fake.routes.relay = { ...recommends(TAG.haiku), body: { relay_data: {} } }
+    await resolveOn(fake)
+    expect(fake.last()).toBe('Gave no recommendation · request unchanged')
+  })
+
+  test('ask: the question goes to the TUI, and Switch moves the prompt', async () => {
+    const fake = await started()
+    fake.routes.relay = recommends(TAG.haiku)
+    fake.core.step('ses_main', true)
+    const resolved = fake.core.resolve({
+      sessionID: 'ses_main',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+    })
+    await flush()
+    const [ask] = fake.asks()
+    expect(ask).toMatchObject({ sessionID: 'ses_main', pick: 'Haiku', from: 'Opus' })
+    expect(fake.core.snapshot('ses_main').asking).toMatchObject({ pick: 'Haiku', from: 'Opus' })
+    fake.core.seen(ask!.id)
+    await fake.clock.advance(5000)
+    fake.core.press(ask!.id, 'yes')
+    expect((await resolved).id).toBe('claude-haiku-5-5')
+    expect(fake.last()).toBe('Switched Opus → Haiku')
+    expect(fake.notices()).toEqual([])
+    expect(fake.core.snapshot('ses_main').asking).toBeNull()
+  })
+
+  test('ask: Keep keeps the model', async () => {
+    const fake = await started()
+    fake.routes.relay = recommends(TAG.haiku)
+    fake.core.step('ses_main', true)
+    const resolved = fake.core.resolve({
+      sessionID: 'ses_main',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+    })
+    await flush()
+    fake.core.seen(fake.asks()[0]!.id)
+    await flush()
+    fake.core.press(fake.asks()[0]!.id, 'no')
+    expect((await resolved).id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Recommends Haiku · kept Opus')
+  })
+
+  test('ask: a question left open closes after 30 s and keeps the model', async () => {
+    const fake = await started()
+    fake.routes.relay = recommends(TAG.haiku)
+    fake.core.step('ses_main', true)
+    const resolved = fake.core.resolve({
+      sessionID: 'ses_main',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+    })
+    await flush()
+    fake.core.seen(fake.asks()[0]!.id)
+    await fake.clock.advance(ASK_MS)
+    expect((await resolved).id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Recommends Haiku · kept Opus, ignored')
+  })
+
+  test('ask: with no TUI to show the question, the prompt goes on unasked', async () => {
+    const fake = await started()
+    fake.routes.relay = recommends(TAG.haiku)
+    const model = await resolveOn(fake, { waitMs: SEEN_MS })
+    expect(model.id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Recommends Haiku · kept Opus, nobody to ask')
+  })
+
+  test('a press on a question already closed does nothing', async () => {
+    const fake = await started()
+    fake.routes.relay = recommends(TAG.haiku)
+    await resolveOn(fake, { waitMs: SEEN_MS })
+    expect(() => fake.core.press(fake.asks()[0]!.id, 'yes')).not.toThrow()
+    expect(fake.last()).toBe('Recommends Haiku · kept Opus, nobody to ask')
+  })
+
+  test('a switch does not stick to a session with no model of its own', async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-haiku-5-5')
+    // OpenCode starts the next prompt on the model the last step ran on.
+    fake.routes.relay = recommends(TAG.opus)
+    expect((await resolveOn(fake, { model: 'claude-haiku-5-5' })).id).toBe('claude-opus-5-5')
+    expect(fake.last()).toBe('Confirms Opus')
+  })
+
+  test('a session with a model of its own starts where the user put it', async () => {
+    const fake = await started({ ...withMode('switch'), sessions: { ses_main: { hasModel: true } } })
+    fake.routes.relay = recommends(TAG.haiku)
+    await resolveOn(fake)
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake, { model: 'claude-haiku-5-5' })).id).toBe('claude-haiku-5-5')
+    expect(fake.last()).toBe('Confirms Haiku')
+  })
+
+  test('/pnyx mode sets the behavior for every session and later ones', async () => {
+    const fake = await started()
+    expect(await fake.core.command('ses_main', 'mode switch')).toBe(
+      'PNYX now switches to the recommended model without asking.',
+    )
+    expect(fake.stored.behavior).toBe('switch')
+    expect(await fake.core.command('ses_main', 'mode maybe')).toBe(
+      'Unknown behavior "maybe". Use /pnyx mode observe, ask or switch.',
+    )
+  })
+})
+
+describe('answers that stop relays', () => {
+  test('a 401 stops this session, refuses the next ones, and /pnyx clears it once PNYX answers', async () => {
+    const fake = await started()
+    fake.routes.relay = { status: 401, body: { message: 'token expired' } }
+    await resolveOn(fake)
+    expect(fake.core.snapshot('ses_main').line).toMatchObject({
+      facts: ['Stopped for this session (token expired)'],
+      color: 'red',
+    })
+    expect(fake.notices()).toEqual(['▲ Stopped for this session (token expired) · 0.0 s'])
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(1)
+    expect(fake.core.snapshot('ses_two').line.facts).toEqual(['Token expired', 'No traces will be recorded'])
+
+    fake.routes.relay = recommends(TAG.opus)
+    await fake.core.command('ses_main', '')
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Connected'])
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(2)
+  })
+
+  test('a charge for another model stops the session for good', async () => {
+    const fake = await started()
+    fake.routes.relay = { status: 200, headers: { 'Pnyx-Trace-Router': 't' } }
+    await resolveOn(fake)
+    await fake.core.command('ses_main', '')
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual([
+      'Stopped for this session (PNYX ran another model and charged for it)',
+    ])
+  })
+
+  test('a 429 pauses every call for its Retry-After, then relays again', async () => {
+    const fake = await started()
+    fake.routes.relay = { status: 429, headers: { 'Retry-After': '60' } }
+    await resolveOn(fake, { waitMs: 0 })
+    expect(fake.core.snapshot('ses_main').line).toMatchObject({
+      facts: ['Rate limited (retry in 1 min)'],
+      command: '/pnyx',
+    })
+    fake.routes.relay = recommends(TAG.opus)
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(1)
+    await fake.clock.advance(60_000)
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(2)
+  })
+
+  test('a 429 never pauses longer than 15 minutes', async () => {
+    const fake = await started()
+    fake.routes.relay = { status: 429, headers: { 'Retry-After': '86400' } }
+    await resolveOn(fake, { waitMs: 0 })
+    expect(fake.core.inspect('ses_main').shared.limitedUntil).toBe(fake.clock.now() + RETRY_MS)
+  })
+
+  test('a prompt PNYX already answered keeps its model while paused', async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = recommends(TAG.haiku)
+    await resolveOn(fake)
+    fake.routes.relay = { status: 429 }
+    await resolveOn(fake, { first: false, model: 'claude-haiku-5-5' })
+    expect((await resolveOn(fake, { first: false, model: 'claude-haiku-5-5' })).id).toBe('claude-haiku-5-5')
+  })
+})
+
+describe('turning it off', () => {
+  test('/pnyx off stops this session only; /pnyx on sends again', async () => {
+    const fake = await started()
+    expect(await fake.core.command('ses_main', 'off')).toBe(
+      'PNYX is off for this session: no conversation goes to PNYX. /pnyx on sends again.',
+    )
+    await resolveOn(fake)
+    await resolveOn(fake, { sessionID: 'ses_two' })
+    expect(fake.relays().map(one => one.headers['x-claude-code-session-id'])).toEqual(['ses_two'])
+    expect(fake.core.snapshot('ses_main').line).toMatchObject({ facts: ['Off for this session'], command: '/pnyx on' })
+    expect(await fake.core.command('ses_main', 'on')).toBe('PNYX is on for this session.')
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(2)
+  })
+
+  test('/pnyx off project keeps the project off in later sessions, and its subagents too', async () => {
+    const fake = await started({ ...READY, sessions: { ses_child: { parentID: 'ses_main' } } })
+    expect(await fake.core.command('ses_main', 'off project')).toBe(
+      'PNYX is off for my-app, now and in later sessions. /pnyx on project undoes it.',
+    )
+    expect(fake.stored.projectsOff).toEqual(['/home/me/my-app'])
+
+    const later = fakeOpenCode({ stored: fake.stored })
+    await later.core.start()
+    await resolveOn(later, { sessionID: 'ses_new' })
+    expect(later.relays()).toEqual([])
+    expect(later.core.snapshot('ses_new').line).toMatchObject({
+      facts: ['Off for this project'],
+      command: '/pnyx on project',
+    })
+
+    expect(await later.core.command('ses_new', 'on')).toBe(
+      'PNYX is on for this session; my-app stays off for later ones.',
+    )
+    expect(await later.core.command('ses_new', 'on project')).toBe('PNYX is on again for my-app.')
+    expect(later.stored.projectsOff).toEqual([])
+  })
+
+  test('the spend is hidden while off', async () => {
+    const fake = await started()
+    fake.core.step('ses_main', true)
+    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', fake.clock.now())
+    await fake.core.stepEnded(
+      'msg_1',
+      { input: 1000, output: 1000, cache: { read: 0, write: 0 } },
+      fake.clock.now(),
+      true,
+    )
+    expect(fake.core.snapshot('ses_main').spent).toBe('$0.02 · Opus 1')
+    await fake.core.command('ses_main', 'off')
+    expect(fake.core.snapshot('ses_main').spent).toBeNull()
+  })
+})
+
+describe('usage and spend', () => {
+  test("each step's usage goes to its trace, timed from the dispatch", async () => {
+    const fake = await started()
+    fake.routes.relay = recommends(TAG.opus, 'trace-42')
+    await resolveOn(fake)
+    const t = fake.clock.now()
+    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', t)
+    fake.core.firstToken('msg_1', t + 300)
+    await fake.core.stepEnded('msg_1', { input: 10, output: 5, cache: { read: 200, write: 30 } }, t + 900, true)
+    const [usage] = fake.usages()
+    expect(usage!.path).toBe('/traces/trace-42/update-usage')
+    expect(JSON.parse(usage!.body)).toEqual({
+      prompt_tokens: 240,
+      completion_tokens: 5,
+      cached_tokens: 200,
+      cache_creation_tokens: 30,
+      time_to_first_token_ms: 300,
+      total_generation_time_ms: 900,
+      status_code: 200,
+    })
+  })
+
+  test('a failed step reports its times with no usage and no status', async () => {
+    const fake = await started()
+    await resolveOn(fake)
+    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', fake.clock.now())
+    await fake.core.stepEnded('msg_1', null, fake.clock.now() + 50, false)
+    expect(JSON.parse(fake.usages()[0]!.body)).toMatchObject({
+      prompt_tokens: -1,
+      time_to_first_token_ms: -1,
+      total_generation_time_ms: 50,
+    })
+    expect(JSON.parse(fake.usages()[0]!.body).status_code).toBeUndefined()
+  })
+
+  test('a step with no relay is counted in the spend and reports nothing', async () => {
+    const fake = await started({ ...READY, token: '' })
+    fake.core.stepStarted('ses_main', 'msg_1', 'eu.anthropic.claude-haiku-5-5', 0)
+    await fake.core.stepEnded('msg_1', { input: 1_000_000, output: 0, cache: { read: 0, write: 0 } }, 1, true)
+    expect(fake.usages()).toEqual([])
+    expect(fake.core.snapshot('ses_main').spent).toBe('$0.50 · Haiku 1')
+  })
+
+  test("a subagent's steps are not in the spend", async () => {
+    const fake = await started({ ...READY, sessions: { ses_child: { parentID: 'ses_main' } } })
+    await fake.core.sessionCreated('ses_child', 'ses_main')
+    fake.core.stepStarted('ses_child', 'msg_1', 'claude-opus-5-5', 0)
+    await fake.core.stepEnded('msg_1', { input: 1000, output: 0, cache: { read: 0, write: 0 } }, 1, true)
+    expect(fake.core.snapshot('ses_child').spent).toBeNull()
+  })
+
+  test('a usage update answered 429 pauses PNYX', async () => {
+    const fake = await started()
+    await resolveOn(fake)
+    fake.routes.traces = { status: 429, headers: { 'Retry-After': '30' } }
+    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', 0)
+    await fake.core.stepEnded('msg_1', null, 1, false)
+    expect(fake.core.inspect('ses_main').shared.limitedUntil).toBe(fake.clock.now() + 30_000)
+  })
+})
+
+describe('setup', () => {
+  test('the URL takes https, or http on localhost, and never a user name', async () => {
+    const fake = await started()
+    expect(await fake.core.setUrl('gateway')).toBe('"gateway" is not a URL: it was not saved.')
+    const refused =
+      '"http://gateway.example.com" was not saved: use an https:// URL with no user name (http:// only for localhost).'
+    expect(await fake.core.setUrl('http://gateway.example.com')).toBe(refused)
+    expect(await fake.core.setUrl('https://me@gateway.example.com')).toBe(
+      '"https://me@gateway.example.com" was not saved: use an https:// URL with no user name (http:// only for localhost).',
+    )
+    expect(fake.stored.url).toBeUndefined()
+    expect(await fake.core.setUrl('http://localhost:8080/')).toBeNull()
+    expect(fake.stored.url).toBe('http://localhost:8080')
+    expect(fake.received.at(-1)!.path).toBe('/insights/models?service=text-generation')
+  })
+
+  test('a URL in the plugin options is the default until /pnyx setup sets one', async () => {
+    const fake = await started({ ...READY, url: 'http://127.0.0.1:4100/' })
+    expect(fake.received[0]!.path).toBe('/insights/models?service=text-generation')
+    expect(fake.core.snapshot('ses_main').url).toBe('http://127.0.0.1:4100')
+    const refused = await started({ ...READY, url: 'http://gateway.example.com' })
+    expect(refused.core.snapshot('ses_main').url).toBe('https://gateway.pnyxai.com')
+    expect(refused.logs).toEqual([
+      '"http://gateway.example.com" was not saved: use an https:// URL with no user name (http:// only for localhost).',
+    ])
+  })
+
+  test('/pnyx setup defaults: the gateway, Ask and the models PNYX proposes; the key is untouched', async () => {
+    const other = { ...MAP, haiku: null }
+    const fake = await started({ stored: { map: other, url: 'http://localhost:1', behavior: 'switch' } })
+    expect(await fake.core.command('ses_main', 'setup defaults')).toBe(
+      'PNYX defaults: URL https://gateway.pnyxai.com, mode Ask, the models PNYX proposes. The API key is unchanged.',
+    )
+    expect(fake.stored).toMatchObject({ map: MAP })
+    expect(fake.stored.url).toBeUndefined()
+    expect(fake.stored.behavior).toBeUndefined()
+  })
+
+  test('/pnyx balance reads the balance, and with no token makes no request', async () => {
+    const fake = await started()
+    expect(await fake.core.command('ses_main', 'balance')).toBe(
+      'PNYX balance: USD 12.4000 (plan 10.0000, credit 2.4000) · https://app.pnyxai.com',
+    )
+    const none = await started({ ...READY, token: '' })
+    expect(await none.core.command('ses_main', 'balance')).toBe(
+      'PNYX balance not read: there is no token. To set it, set PNYX_TOKEN and restart OpenCode.',
+    )
+    expect(none.received).toEqual([])
+  })
+
+  test('/pnyx models lists the map', async () => {
+    const fake = await started()
+    expect(await fake.core.command('ses_main', 'models')).toStartWith('PNYX models, for each Claude model:\nHaiku → ')
+  })
+
+  test('/pnyx says the status in the band words', async () => {
+    const fake = await started()
+    const text = await fake.core.command('ses_main', '')
+    expect(text.split('\n').slice(0, 5)).toEqual([
+      'PNYX v9.9.9 · https://gateway.pnyxai.com',
+      'Status: Connected',
+      'API key: Set',
+      'Mode: Ask',
+      'Balance: $24.9600',
+    ])
+  })
+})
+
+test('the token never reaches the band, a notice, the status or a log', async () => {
+  const fake = await started()
+  fake.routes.relay = new Error(`connect ECONNREFUSED with ${TOKEN}`) as never
+  await resolveOn(fake)
+  fake.routes.relay = { status: 401, body: { message: `bad token ${TOKEN}` } }
+  await fake.core.command('ses_main', 'on')
+  await resolveOn(fake)
+  const everything = JSON.stringify([
+    fake.core.snapshot('ses_main'),
+    fake.emitted,
+    fake.logs,
+    await fake.core.command('ses_main', ''),
+  ])
+  expect(everything).not.toContain(TOKEN)
+})
+
+describe('modelFor', () => {
+  test('swaps the Claude part of the id in use when the provider has it', () => {
+    expect(
+      modelFor('haiku', 'eu.anthropic.claude-opus-5-5', ['eu.anthropic.claude-haiku-5-5', 'claude-haiku-5-5']),
+    ).toBe('eu.anthropic.claude-haiku-5-5')
+  })
+  test("takes the row's own id, then the first id that holds it", () => {
+    expect(modelFor('sonnet', 'gpt-5', ['claude-sonnet-5-5'])).toBe('claude-sonnet-5-5')
+    expect(modelFor('sonnet', 'gpt-5', ['z.claude-sonnet-5-5', 'a.claude-sonnet-5-5'])).toBe('a.claude-sonnet-5-5')
+    expect(modelFor('fable', 'claude-opus-5-5', ['claude-fable-5-1'])).toBeNull()
+  })
+})

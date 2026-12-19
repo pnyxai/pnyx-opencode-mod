@@ -1,0 +1,11 @@
+// ~/.config/opencode/opencode.jsonc: PNYX in every project, the token from the environment.
+// Start OpenCode where PNYX_TOKEN is exported.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/pnyx-opencode-mod",
+      "options": { "token": "{env:PNYX_TOKEN}" }
+    }
+  ]
+}

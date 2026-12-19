@@ -1,0 +1,11 @@
+// ~/.config/opencode/opencode.jsonc: another PNYX gateway as the default URL. It must be
+// https://, or http:// on localhost, with no user name; /pnyx setup can still save another.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/path/to/pnyx-opencode-mod",
+      "options": { "token": "{env:PNYX_TOKEN}", "url": "http://localhost:8080" }
+    }
+  ]
+}

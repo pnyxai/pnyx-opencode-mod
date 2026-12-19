@@ -1,0 +1,159 @@
+/**
+ * A fake OpenCode for the server part: a clock that moves only when a test says so, an
+ * in-memory PNYX with the stub's answers, storage, sessions and models. Nothing waits on
+ * real time or the network, so every test runs the same way every time.
+ */
+import { createCore, SEEN_MS } from '../src/core'
+import type { Clock, Emitted, Host } from '../src/core'
+import type { Http } from '../src/http'
+import type { Stored } from '../src/trace'
+import { DEFAULT_ROUTES } from './gateway-stub'
+import type { Received, Reply, Routes } from './gateway-stub'
+
+export const TOKEN = 'fake-token-for-tests-123'
+
+/** Lets every pending promise and timer callback of the fake world run. */
+export async function flush(): Promise<void> {
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve))
+}
+
+export class FakeClock implements Clock {
+  t = 1_800_000_000_000
+  private sleepers: { at: number; resolve: () => void }[] = []
+  private timers: { every: number; next: number; run: () => void; stopped: boolean }[] = []
+
+  now = () => this.t
+  sleep = (ms: number) => new Promise<void>(resolve => this.sleepers.push({ at: this.t + Math.max(0, ms), resolve }))
+  every = (ms: number, run: () => void) => {
+    const timer = { every: ms, next: this.t + ms, run, stopped: false }
+    this.timers.push(timer)
+    return () => {
+      timer.stopped = true
+    }
+  }
+
+  /** Moves the clock `ms` forward, waking each sleeper and timer at its own time, in order. */
+  async advance(ms: number): Promise<void> {
+    const end = this.t + ms
+    await flush()
+    for (;;) {
+      const live = this.timers.filter(timer => !timer.stopped)
+      const next = Math.min(...this.sleepers.map(s => s.at), ...live.map(timer => timer.next))
+      if (!(next <= end)) break
+      this.t = Math.max(this.t, next)
+      for (const sleeper of this.sleepers.filter(s => s.at <= this.t)) {
+        this.sleepers.splice(this.sleepers.indexOf(sleeper), 1)
+        sleeper.resolve()
+      }
+      for (const timer of live.filter(timer => timer.next <= this.t)) {
+        timer.next += timer.every
+        timer.run()
+      }
+      await flush()
+    }
+    this.t = end
+    await flush()
+  }
+}
+
+type Session = { parentID?: string; hasModel?: boolean; messages?: Stored[] }
+
+export type World = {
+  routes?: Partial<Routes>
+  stored?: Record<string, unknown>
+  token?: string
+  sessions?: Record<string, Session>
+  /** The model ids each provider offers. */
+  providers?: Record<string, string[]>
+  project?: string
+  /** The `url` of the plugin options. */
+  url?: string
+}
+
+const ANTHROPIC = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-5']
+
+export function fakeOpenCode(world: World = {}) {
+  const clock = new FakeClock()
+  const routes: Routes = { ...DEFAULT_ROUTES, ...world.routes }
+  const received: Received[] = []
+  const stored: Record<string, unknown> = structuredClone(world.stored ?? {})
+  const emitted: Emitted[] = []
+  const logs: string[] = []
+  const sessions: Record<string, Session> = { ses_main: {}, ...world.sessions }
+
+  const routeOf = (path: string): keyof Routes | null => {
+    if (path.startsWith('/insights/models')) return 'models'
+    if (path.startsWith('/insights/leaderboard')) return 'leaderboard'
+    if (path === '/healthz') return 'healthz'
+    if (path === '/relay/text-generation/v1/messages') return 'relay'
+    if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'
+    if (path === '/consumption/budget') return 'budget'
+    return null
+  }
+
+  const http: Http = async (url, { method, headers, body }) => {
+    const { pathname, search } = new URL(url)
+    received.push({ method, path: `${pathname}${search}`, headers: lower(headers), body: body ?? '' })
+    const route = routeOf(pathname)
+    if (!route) return { status: 404, headers: {}, text: '{}' }
+    const reply: Reply = routes[route]
+    if (reply instanceof Error) throw reply
+    if (reply.delayMs) await clock.sleep(reply.delayMs)
+    return {
+      status: reply.status,
+      headers: lower(reply.headers ?? {}),
+      text: typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body ?? {}),
+    }
+  }
+
+  const host: Host = {
+    http,
+    clock,
+    storage: {
+      get: async key => structuredClone(stored[key]),
+      set: async (key, value) => void (stored[key] = structuredClone(value)),
+      remove: async key => void delete stored[key],
+    },
+    conversation: async id => sessions[id]?.messages ?? [{ type: 'user', text: 'What colour is a ripe banana?' }],
+    session: async id => ({ parentID: sessions[id]?.parentID ?? null, hasModel: sessions[id]?.hasModel ?? false }),
+    models: async providerID => (world.providers ?? { anthropic: ANTHROPIC })[providerID] ?? [],
+    project: world.project ?? '/home/me/my-app',
+    emit: event => void emitted.push(event),
+    log: message => void logs.push(message),
+    versions: { plugin: '9.9.9', opencode: '2.6.4' },
+  }
+
+  const core = createCore(host, world.token ?? TOKEN, { url: world.url })
+  return {
+    core,
+    clock,
+    routes,
+    received,
+    stored,
+    emitted,
+    logs,
+    sessions,
+    relays: () => received.filter(one => one.path === '/relay/text-generation/v1/messages'),
+    usages: () => received.filter(one => one.path.endsWith('/update-usage')),
+    asks: () => emitted.filter((one): one is Extract<Emitted, { type: 'ask' }> => one.type === 'ask'),
+    notices: () => emitted.filter(one => one.type === 'notice').map(one => (one as { text: string }).text),
+    /** The band's last decision for `sessionID`. */
+    last: (sessionID = 'ses_main') => core.snapshot(sessionID).lastRequest?.text,
+  }
+}
+
+const lower = (headers: Record<string, string>) =>
+  Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))
+
+export type Fake = ReturnType<typeof fakeOpenCode>
+
+/** Runs a `primary` resolve to its end, moving the clock as it waits; resolves to the model it went on with. */
+export async function resolveOn(
+  fake: Fake,
+  { sessionID = 'ses_main', model = 'claude-opus-5-5', providerID = 'anthropic', first = true, waitMs = SEEN_MS } = {},
+) {
+  fake.core.step(sessionID, first)
+  const resolved = fake.core.resolve({ sessionID, kind: 'primary', model: { providerID, id: model } })
+  await fake.clock.advance(waitMs)
+  return resolved
+}
