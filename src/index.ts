@@ -4,7 +4,7 @@ import pkg from '../package.json' with { type: 'json' }
 import { createCore } from './core'
 import type { Clock, Emitted, Host } from './core'
 import { fetchHttp } from './http'
-import type { LocalModel, ModelOption, Prices } from './remote'
+import type { LocalModel, ModelOption, Prices } from './map'
 import { Pnyx } from './rpc'
 import type { Stored, Tokens } from './trace'
 import type { ModelMap } from './types'
@@ -57,10 +57,12 @@ function modelsOf(options: Readonly<Record<string, unknown>>): Record<string, Mo
   )
 }
 
-/** OpenCode's prices for a model, from its first cost tier. */
-function pricesOf(cost: readonly { input: number; output: number; cache: { read: number } }[] | undefined): Prices {
-  const first = cost?.[0]
-  return first ? { input: Number(first.input), output: Number(first.output), cache: Number(first.cache.read) } : {}
+/** OpenCode's base prices for a model: those with no context tier, as opposed to a price for long contexts. */
+function pricesOf(
+  cost: readonly { tier?: unknown; input: number; output: number; cache: { read: number } }[] | undefined,
+): Prices {
+  const base = cost?.find(one => one.tier === undefined) ?? cost?.[0]
+  return base ? { input: Number(base.input), output: Number(base.output), cache: Number(base.cache.read) } : {}
 }
 
 export default Plugin.define({
@@ -84,10 +86,6 @@ export default Plugin.define({
         }
         return { parentID: info.parentID ?? null, hasModel: info.model !== undefined }
       },
-      models: async providerID =>
-        (await ctx.model.list()).data
-          .filter(model => model.providerID === providerID && model.enabled)
-          .map(model => String(model.id)),
       project: ctx.location.project.directory,
       emit: event => emit(event),
       log: message => console.error(`[pnyx] ${message}`),
@@ -110,7 +108,10 @@ export default Plugin.define({
     const core = createCore(host, tokenOf(ctx.options), { url, remote, models: modelsOf(ctx.options) })
 
     const rpc = await ctx.rpc.register(Pnyx, {
-      state: async input => core.snapshot(((input as { sessionID?: string }).sessionID ?? null) || null),
+      state: async input => {
+        await core.refreshLocals()
+        return core.snapshot(((input as { sessionID?: string }).sessionID ?? null) || null)
+      },
       command: async input => {
         const { sessionID = '', args = '' } = input as { sessionID?: string; args?: string }
         return { text: await core.command(sessionID, args) }
@@ -168,7 +169,7 @@ export default Plugin.define({
             core.stepStarted(
               data.sessionID,
               data.assistantMessageID,
-              (data.model as { id: string }).id,
+              data.model as { providerID: string; id: string },
               data.started as number,
             )
             break
@@ -176,7 +177,7 @@ export default Plugin.define({
             core.firstToken(data.assistantMessageID, at)
             break
           case 'session.step.ended':
-            void core.stepEnded(data.assistantMessageID, data.tokens as Tokens, at, true)
+            void core.stepEnded(data.assistantMessageID, data.tokens as Tokens, at, true, data.cost as number)
             break
           case 'session.step.failed':
             void core.stepEnded(data.assistantMessageID, (data.tokens as Tokens | undefined) ?? null, at, false)

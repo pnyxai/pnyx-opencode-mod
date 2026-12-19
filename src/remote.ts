@@ -6,11 +6,11 @@
  */
 import { parse, printable } from './http'
 import type { Connection } from './http'
-import { candidatesOf, FAMILIES, toMapped } from './map'
+import { suppliersOf } from './map'
+import type { Row } from './map'
 import { redactedDeep } from './redact'
 import { readAnswer } from './trace'
 import type { Relayed } from './trace'
-import type { MappedModel, Model, ModelMap } from './types'
 
 /** PNYX's default limit for a request body. */
 const MAX_BODY_BYTES = 4 * 1024 * 1024
@@ -20,36 +20,6 @@ export const REMOTE_WAIT_MS = 20_000
 
 /** The request formats PNYX takes, by the end of the provider's path. */
 export const FORMAT_PATHS = ['/v1/messages', '/v1/chat/completions', '/v1/responses'] as const
-
-/** USD per million tokens; a price left out is the one PNYX knows for the model, and 0 is free. */
-export type Prices = { input?: number; output?: number; cache?: number }
-
-/** A model OpenCode offers, as `ctx.model.list()` gives it. */
-export type LocalModel = {
-  providerID: string
-  id: string
-  name: string
-  /** OpenCode's prices for it, from its first cost tier; empty when OpenCode has none. */
-  prices: Prices
-}
-
-/** One entry of the `models` option: the PNYX model a local model stands for, its prices, or both. */
-export type ModelOption = string | ({ model?: string } & Prices)
-
-/** A local model and the PNYX catalogue model that stands for it. */
-export type Row = { providerID: string; id: string; label: string; pnyx: MappedModel; prices: Prices }
-
-const familyOf = (id: string) => FAMILIES.find(family => id.includes(family))
-
-export const nameOf = (model: Pick<MappedModel, 'supplier_string'>) => model.supplier_string.replace(/^external_/, '')
-
-/** A model name compared without its provider, case, punctuation, date or `latest`. */
-export function normalized(name: string): string {
-  return (name.split('/').at(-1) ?? name)
-    .toLowerCase()
-    .replace(/[._:\s]+/g, '-')
-    .replace(/-(?:\d{8}|latest)$/, '')
-}
 
 /** Where a request in `url`'s format goes on PNYX, or null when PNYX does not take that format. */
 export function formatPathOf(url: string): string | null {
@@ -61,77 +31,6 @@ export function formatPathOf(url: string): string | null {
   }
   const path = FORMAT_PATHS.find(one => pathname.endsWith(one))
   return path ? `/relay/text-generation${path}` : null
-}
-
-/**
- * The local models a request declares to PNYX. Each takes, in order: the PNYX model named for
- * it in the `models` option, the model the saved map gives its Claude family, or the PNYX model
- * of the same name. A local model with none is not declared. Its prices are the option's, else
- * OpenCode's, each one on its own.
- */
-export function localRows(
-  locals: readonly LocalModel[],
-  catalogue: readonly Model[],
-  options: Readonly<Record<string, ModelOption>>,
-  saved: ModelMap | null,
-): Row[] {
-  const candidates = candidatesOf([...catalogue])
-  const byName = (name: string) =>
-    candidates.find(one => one.model_name === name || nameOf(one) === name || one.supplier_string === name)
-
-  return locals.flatMap(local => {
-    const option = options[`${local.providerID}/${local.id}`]
-    const { model: named, ...prices } = typeof option === 'string' ? { model: option } : (option ?? {})
-    const family = local.providerID === 'anthropic' ? familyOf(local.id) : undefined
-    const fromMap = family ? saved?.[family] : null
-    const sameName = candidates.find(one =>
-      [one.model_name, nameOf(one)].some(name => normalized(name) === normalized(local.id)),
-    )
-    // A model named in the option is the only choice: a name PNYX does not list declares nothing.
-    const matched = named !== undefined ? byName(named) : (fromMap ?? sameName)
-    if (!matched) return []
-    return [
-      {
-        providerID: local.providerID,
-        id: local.id,
-        label: local.name,
-        pnyx: toMapped(matched),
-        prices: { ...local.prices, ...definedOf(prices) },
-      },
-    ]
-  })
-}
-
-const definedOf = (prices: Prices): Prices =>
-  Object.fromEntries(Object.entries(prices).filter(([, value]) => typeof value === 'number' && value >= 0))
-
-/** The price segments of one entry, in PNYX's order; they stop at the first price left out. */
-export function priceSegments({ input, output, cache }: Prices): string {
-  const segments: string[] = []
-  for (const value of [input, output, cache]) {
-    if (value === undefined) break
-    segments.push(String(Number(value.toFixed(6))))
-  }
-  return segments.map(one => `;${one}`).join('')
-}
-
-/** The `Pnyx-Local-Suppliers` value: each PNYX name once, with its length and the local model's prices. */
-export function suppliersOf(rows: readonly Row[]): string {
-  const seen = new Set<string>()
-  return rows
-    .flatMap(row => {
-      const name = nameOf(row.pnyx)
-      if (seen.has(name)) return []
-      seen.add(name)
-      return [`${name};${row.pnyx.max_model_len}${priceSegments(row.prices)}`]
-    })
-    .join(',')
-}
-
-/** The local model a tag names; one of the request's own provider comes first. */
-export function rowOfTag(rows: readonly Row[], tag: string, providerID: string): Row | null {
-  const named = rows.filter(row => nameOf(row.pnyx) === tag)
-  return named.find(row => row.providerID === providerID) ?? named[0] ?? null
 }
 
 /** What PNYX did with one request in remote mode. */

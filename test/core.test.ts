@@ -1,21 +1,43 @@
 import { describe, expect, test } from 'bun:test'
 
-import { ASK_MS, HEALTH_EVERY_MS, modelFor, RETRY_MS, SEEN_MS, WAIT_MS } from '../src/core'
-import { proposeMap } from '../src/map'
-import { MODELS, SCORES } from './fixtures'
+import { ASK_MS, formatCost, HEALTH_EVERY_MS, RETRY_MS, SEEN_MS, WAIT_MS } from '../src/core'
+import { toMapped } from '../src/map'
+import type { LocalModel } from '../src/map'
+import type { MappedModel } from '../src/types'
+import { MODELS } from './fixtures'
 import { recommends } from './gateway-stub'
 import { fakeOpenCode, flush, resolveOn, TOKEN } from './harness'
 import type { Fake, World } from './harness'
 
-const MAP = proposeMap(MODELS, SCORES)!
-/** What each row of MAP is called in a recommendation. */
-const TAG = {
-  haiku: MAP.haiku!.supplier_string.replace('external_', ''),
-  sonnet: MAP.sonnet!.supplier_string.replace('external_', ''),
-  opus: MAP.opus!.supplier_string.replace('external_', ''),
-  fable: MAP.fable!.supplier_string.replace('external_', ''),
+const pnyx = (name: string): MappedModel => toMapped(MODELS.find(one => one.model_name === name) as MappedModel)
+const anthropic = (id: string, name: string): LocalModel => ({ providerID: 'anthropic', id, name, prices: {} })
+const google = (id: string, name: string, input: number, output: number): LocalModel => ({
+  providerID: 'google',
+  id,
+  name,
+  prices: { input, output, cache: input / 10 },
+})
+/** The user's Anthropic models in OpenCode, with the names OpenCode gives them. */
+const LOCALS = [
+  anthropic('claude-haiku-5-5', 'Haiku'),
+  anthropic('claude-sonnet-5-5', 'Sonnet'),
+  anthropic('claude-opus-5-5', 'Opus'),
+  anthropic('claude-fable-5-2', 'Fable'),
+]
+/** The map the user saved for them. */
+const MAP = {
+  'anthropic/claude-haiku-5-5': pnyx('anthropic/claude-haiku-4.5'),
+  'anthropic/claude-sonnet-5-5': pnyx('anthropic/claude-sonnet-4.6'),
+  'anthropic/claude-opus-5-5': pnyx('x-ai/grok-4.5'),
+  'anthropic/claude-fable-5-2': pnyx('deepseek/deepseek-v4.1-flash'),
 }
-const READY: World = { stored: { map: MAP } }
+/** What PNYX calls each of them in a recommendation. */
+const TAG = { haiku: 'claude-haiku-4.5', sonnet: 'claude-sonnet-4.6', opus: 'grok-4.5', fable: 'deepseek-v4.1-flash' }
+const READY: World = { stored: { map: MAP }, locals: LOCALS }
+const GEMINI = [
+  google('gemini-3.1-pro-preview', 'Gemini 3.1 Pro', 2, 12),
+  google('gemini-3-flash-preview', 'Gemini 3 Flash', 0.5, 3),
+]
 
 async function started(world: World = READY): Promise<Fake> {
   const fake = fakeOpenCode(world)
@@ -52,10 +74,11 @@ describe('the start check', () => {
     expect(fake.received[0]!.headers['user-agent']).toBe('pnyx-opencode-mod/9.9.9 opencode/2.6.4')
   })
 
-  test('with no map, PNYX proposes one from its ranking, and nothing is relayed until it is saved', async () => {
-    const fake = await started({})
+  test('with no map, PNYX proposes one from your models, and nothing is relayed until it is saved', async () => {
+    const fake = await started({ locals: [...LOCALS, google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)] })
     const snapshot = fake.core.snapshot('ses_main')
-    expect(snapshot.proposal).toEqual(MAP)
+    // Gemini 3.6 Flash has a PNYX model of its line and generation; PNYX lists no Claude 5.
+    expect(snapshot.proposal).toEqual({ 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') })
     expect(snapshot.line.facts).toEqual(['Connected', 'No model map, see /pnyx setup'])
     await resolveOn(fake)
     expect(fake.relays()).toEqual([])
@@ -65,6 +88,28 @@ describe('the start check', () => {
     expect(fake.core.snapshot('ses_main').proposal).toBeNull()
     await resolveOn(fake)
     expect(fake.relays()).toHaveLength(1)
+  })
+
+  test("a map of the old four Claude rows is no map: PNYX proposes one of the user's models", async () => {
+    const old = { haiku: MAP['anthropic/claude-haiku-5-5'], sonnet: null, opus: null, fable: null }
+    const fake = await started({ locals: [...LOCALS, ...GEMINI], stored: { map: old } })
+    expect(fake.core.snapshot('ses_main').proposal).not.toBeNull()
+    await resolveOn(fake)
+    expect(fake.relays()).toEqual([])
+  })
+
+  test('models OpenCode lists only after the plugin loads are in the map on offer', async () => {
+    const world: World = { locals: [] }
+    const fake = await started(world)
+    expect(fake.core.snapshot('ses_main').proposal).toBeNull()
+    world.locals = [...LOCALS, google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)]
+    await fake.core.refreshLocals()
+    expect(fake.core.snapshot('ses_main').proposal).toEqual({
+      'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview'),
+    })
+    fake.core.notNow()
+    await fake.core.refreshLocals()
+    expect(fake.core.snapshot('ses_main').proposal).toBeNull()
   })
 
   test('a session kept off is not offered the first map', async () => {
@@ -82,12 +127,11 @@ describe('the start check', () => {
     expect(fake.core.snapshot('ses_two').proposal).not.toBeNull()
   })
 
-  test('a map with one model in two rows is not saved', async () => {
+  test('one PNYX model may stand for several of your models', async () => {
     const fake = await started({})
-    expect(await fake.core.saveMap({ ...MAP, opus: MAP.fable })).toBe(
-      'A PNYX model can stand for one Claude model only.',
-    )
-    expect(fake.stored.map).toBeUndefined()
+    const fable = MAP['anthropic/claude-fable-5-2']
+    expect(await fake.core.saveMap({ ...MAP, 'anthropic/claude-opus-5-5': fable })).toBeNull()
+    expect(fake.core.snapshot('ses_main').changes).toEqual([])
   })
 
   for (const [status, body, line] of [
@@ -111,9 +155,25 @@ describe('the start check', () => {
     expect(fake.relays()).toHaveLength(1)
   })
 
+  test('while PNYX cannot list its models, only the models saved in the map are declared', async () => {
+    const map = { 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') }
+    const world = { stored: { map }, locals: [...GEMINI, google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)] }
+    const pro = { providerID: 'google', model: 'gemini-3.1-pro-preview' }
+    const fake = await started({ ...world, routes: { models: { status: 503 } } })
+    await resolveOn(fake, pro)
+    expect(fake.relays()[0]!.headers['pnyx-supplier-allow']).toBe('gemini-3-flash-preview')
+    // With the catalogue, the other Gemini models follow their names.
+    const listed = await started(world)
+    await resolveOn(listed, pro)
+    expect(listed.relays()[0]!.headers['pnyx-supplier-allow']).toBe('gemini-3.1-pro-preview,gemini-3-flash-preview')
+  })
+
   test('a mapped model gone from PNYX is a change to answer, and "Keep as is" silences it', async () => {
-    const gone = { ...MAP, fable: { model_name: 'old/model', supplier_string: 'external_old', max_model_len: 1000 } }
-    const fake = await started({ stored: { map: gone } })
+    const gone = {
+      ...MAP,
+      'anthropic/claude-fable-5-2': { model_name: 'old/model', supplier_string: 'external_old', max_model_len: 1000 },
+    }
+    const fake = await started({ ...READY, stored: { map: gone } })
     expect(fake.core.snapshot('ses_main').changes).toEqual(['old/model is gone from PNYX'])
     await fake.core.keepChanges()
     expect(fake.core.snapshot('ses_main').changes).toEqual([])
@@ -154,21 +214,25 @@ describe('one relay per model request', () => {
     expect(fake.relays()).toEqual([])
   })
 
-  test('the relay declares the mapped rows and names the session', async () => {
+  test('the relay declares the mapped models and names the session', async () => {
     const fake = await started()
     await resolveOn(fake)
     const [sent] = fake.relays()
     expect(sent!.headers['authorization']).toBe(`Bearer ${TOKEN}`)
     expect(sent!.headers['x-claude-code-session-id']).toBe('ses_main')
-    expect(sent!.headers['pnyx-supplier-allow']).toBe(Object.values(TAG).join(','))
+    // In the order a switch would choose, so PNYX gets the prices of the model it would run.
+    expect(sent!.headers['pnyx-supplier-allow']).toBe([TAG.opus, TAG.haiku, TAG.fable, TAG.sonnet].join(','))
     expect(JSON.parse(sent!.body).messages).toEqual([{ role: 'user', content: 'What colour is a ripe banana?' }])
   })
 
   test('a declared model gone from PNYX is left out of the header', async () => {
-    const gone = { ...MAP, fable: { model_name: 'old/model', supplier_string: 'external_old', max_model_len: 1000 } }
-    const fake = await started({ stored: { map: gone } })
+    const gone = {
+      ...MAP,
+      'anthropic/claude-fable-5-2': { model_name: 'old/model', supplier_string: 'external_old', max_model_len: 1000 },
+    }
+    const fake = await started({ ...READY, stored: { map: gone } })
     await resolveOn(fake)
-    expect(fake.relays()[0]!.headers['pnyx-supplier-allow']).toBe([TAG.haiku, TAG.sonnet, TAG.opus].join(','))
+    expect(fake.relays()[0]!.headers['pnyx-supplier-allow']).toBe([TAG.opus, TAG.haiku, TAG.sonnet].join(','))
   })
 
   test("a prompt's later steps keep its decision, do not wait, and are relayed in the background", async () => {
@@ -215,7 +279,7 @@ describe('one relay per model request', () => {
     expect(model.id).toBe('claude-opus-5-5')
     expect(fake.last()).toBe('No answer within 6 s · request unchanged')
     await fake.clock.advance(2000)
-    expect(fake.last()).toBe('Recommended Haiku too late · request unchanged')
+    expect(fake.last()).toBe(`Recommended ${TAG.haiku} too late · request unchanged`)
     expect(fake.core.inspect('ses_main').session.relays).toMatchObject({ late: 1, failed: 0 })
   })
 
@@ -232,7 +296,7 @@ describe('one relay per model request', () => {
 })
 
 describe('what each mode does with a recommendation', () => {
-  test('the row in use is confirmed in every mode', async () => {
+  test('the model in use is confirmed in every mode', async () => {
     for (const mode of ['observe', 'ask', 'switch']) {
       const fake = await started(withMode(mode))
       fake.routes.relay = recommends(TAG.opus)
@@ -242,7 +306,7 @@ describe('what each mode does with a recommendation', () => {
     }
   })
 
-  test('observe only shows another row', async () => {
+  test('observe only shows another model', async () => {
     const fake = await started(withMode('observe'))
     fake.routes.relay = recommends(TAG.haiku)
     expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
@@ -257,34 +321,83 @@ describe('what each mode does with a recommendation', () => {
     expect(fake.notices()).toEqual(['⇄ Switched Opus → Haiku · 0.0 s'])
   })
 
-  test('switch keeps a provider prefix such as a Bedrock region', async () => {
-    const fake = await started({
-      ...withMode('switch'),
-      providers: {
-        'amazon-bedrock': [
-          'eu.anthropic.claude-haiku-5-5',
-          'eu.anthropic.claude-opus-5-5',
-          'anthropic.claude-haiku-5-5',
-        ],
-      },
-    })
-    fake.routes.relay = recommends(TAG.haiku)
-    const model = await resolveOn(fake, { providerID: 'amazon-bedrock', model: 'eu.anthropic.claude-opus-5-5' })
-    expect(model).toEqual({ providerID: 'amazon-bedrock', id: 'eu.anthropic.claude-haiku-5-5' })
+  test("switch moves a Gemini request to the Gemini model PNYX recommends, declared at OpenCode's prices", async () => {
+    const fake = await started({ ...withMode('switch'), stored: { map: {}, behavior: 'switch' }, locals: GEMINI })
+    fake.routes.relay = recommends('gemini-3-flash-preview')
+    const model = await resolveOn(fake, { providerID: 'google', model: 'gemini-3.1-pro-preview' })
+    expect(model).toEqual({ providerID: 'google', id: 'gemini-3-flash-preview' })
+    expect(fake.last()).toBe('Switched Gemini 3.1 Pro → Gemini 3 Flash')
+    expect(fake.relays()[0]!.headers['pnyx-local-suppliers']).toBe(
+      'gemini-3.1-pro-preview;1048576;2;12;0.2,gemini-3-flash-preview;1048576;0.5;3;0.05',
+    )
   })
 
-  test('a row the provider does not offer keeps the model', async () => {
-    const fake = await started({ ...withMode('switch'), providers: { anthropic: ['claude-opus-5-5'] } })
+  test('of several models that stand for the recommended one, the one in use is confirmed, else its namesake runs', async () => {
+    const flash = google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)
+    const map = { 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') }
+    const fake = await started({ stored: { map, behavior: 'switch' }, locals: [...GEMINI, flash] })
+    fake.routes.relay = recommends('gemini-3-flash-preview')
+    expect((await resolveOn(fake, { providerID: 'google', model: 'gemini-3.6-flash' })).id).toBe('gemini-3.6-flash')
+    expect(fake.last()).toBe('Confirms Gemini 3.6 Flash')
+    expect(fake.relays()[0]!.headers['pnyx-local-suppliers']).toStartWith('gemini-3-flash-preview;1048576;0.3;2.5;')
+    const model = await resolveOn(fake, { providerID: 'google', model: 'gemini-3.1-pro-preview', sessionID: 'ses_two' })
+    expect(model.id).toBe('gemini-3-flash-preview')
+  })
+
+  test('a PNYX model several stand for is declared at the prices of the one a switch would run', async () => {
+    const flash = google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)
+    const map = { 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') }
+    const fake = await started({ stored: { map, behavior: 'switch' }, locals: [GEMINI[0]!, flash, GEMINI[1]!] })
+    fake.routes.relay = recommends('gemini-3-flash-preview')
+    expect((await resolveOn(fake, { providerID: 'google', model: 'gemini-3.1-pro-preview' })).id).toBe(
+      'gemini-3-flash-preview',
+    )
+    expect(fake.relays()[0]!.headers['pnyx-local-suppliers']).toBe(
+      'gemini-3.1-pro-preview;1048576;2;12;0.2,gemini-3-flash-preview;1048576;0.5;3;0.05',
+    )
+  })
+
+  test("only the request's provider's models are declared: OpenCode moves a request only inside its provider", async () => {
+    const fake = await started({ ...withMode('switch'), locals: [...LOCALS, ...GEMINI] })
+    await resolveOn(fake)
+    expect(fake.relays()[0]!.headers['pnyx-supplier-allow']).toBe(
+      [TAG.opus, TAG.haiku, TAG.fable, TAG.sonnet].join(','),
+    )
+    await resolveOn(fake, { providerID: 'google', model: 'gemini-3.1-pro-preview', sessionID: 'ses_two' })
+    expect(fake.relays()[1]!.headers['pnyx-supplier-allow']).toBe('gemini-3.1-pro-preview,gemini-3-flash-preview')
+  })
+
+  test('a failing model list keeps the last one read, and the request goes on', async () => {
+    const world: World = { ...withMode('switch') }
+    const fake = await started(world)
+    world.locals = null
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-haiku-5-5')
+    expect(() => fake.core.snapshot('ses_main')).not.toThrow()
+    expect(fake.logs).toContain("OpenCode's model list failed, the last one stays: provider catalog failed")
+  })
+
+  test('the model in use is named as OpenCode names it, even with no PNYX model of its own', async () => {
+    const { 'anthropic/claude-opus-5-5': _opus, ...noOpus } = MAP
+    const fake = await started({ ...READY, stored: { map: noOpus, behavior: 'switch' } })
+    fake.routes.relay = recommends(TAG.haiku)
+    expect((await resolveOn(fake)).id).toBe('claude-haiku-5-5')
+    expect(fake.last()).toBe('Switched Opus → Haiku')
+  })
+
+  test('a model OpenCode no longer offers is not declared', async () => {
+    const fake = await started({ ...withMode('switch'), locals: LOCALS.filter(one => one.name !== 'Haiku') })
     fake.routes.relay = recommends(TAG.haiku)
     expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
-    expect(fake.last()).toBe('Recommends Haiku, which anthropic does not offer · kept Opus')
+    expect(fake.relays()[0]!.headers['pnyx-supplier-allow']).toBe([TAG.opus, TAG.fable, TAG.sonnet].join(','))
+    expect(fake.last()).toBe(`Recommends ${TAG.haiku}, which none of your models stands for · request unchanged`)
   })
 
   test('a recommendation not in the map, or none, leaves the request alone', async () => {
     const fake = await started(withMode('switch'))
     fake.routes.relay = recommends('someone-else')
     expect((await resolveOn(fake)).id).toBe('claude-opus-5-5')
-    expect(fake.last()).toBe('Recommends someone-else, which is not in your map · request unchanged')
+    expect(fake.last()).toBe('Recommends someone-else, which none of your models stands for · request unchanged')
     fake.routes.relay = { ...recommends(TAG.haiku), body: { relay_data: {} } }
     await resolveOn(fake)
     expect(fake.last()).toBe('Gave no recommendation · request unchanged')
@@ -497,14 +610,15 @@ describe('turning it off', () => {
   test('the spend is hidden while off', async () => {
     const fake = await started()
     fake.core.step('ses_main', true)
-    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', fake.clock.now())
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, fake.clock.now())
     await fake.core.stepEnded(
       'msg_1',
       { input: 1000, output: 1000, cache: { read: 0, write: 0 } },
       fake.clock.now(),
       true,
+      0.02,
     )
-    expect(fake.core.snapshot('ses_main').spent).toBe('$0.02 · Opus 1')
+    expect(fake.core.snapshot('ses_main').spent).toBe('$0.02 · Opus ×1')
     await fake.core.command('ses_main', 'off')
     expect(fake.core.snapshot('ses_main').spent).toBeNull()
   })
@@ -516,7 +630,7 @@ describe('usage and spend', () => {
     fake.routes.relay = recommends(TAG.opus, 'trace-42')
     await resolveOn(fake)
     const t = fake.clock.now()
-    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', t)
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, t)
     fake.core.firstToken('msg_1', t + 300)
     await fake.core.stepEnded('msg_1', { input: 10, output: 5, cache: { read: 200, write: 30 } }, t + 900, true)
     const [usage] = fake.usages()
@@ -535,7 +649,7 @@ describe('usage and spend', () => {
   test('a failed step reports its times with no usage and no status', async () => {
     const fake = await started()
     await resolveOn(fake)
-    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', fake.clock.now())
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, fake.clock.now())
     await fake.core.stepEnded('msg_1', null, fake.clock.now() + 50, false)
     expect(JSON.parse(fake.usages()[0]!.body)).toMatchObject({
       prompt_tokens: -1,
@@ -545,19 +659,27 @@ describe('usage and spend', () => {
     expect(JSON.parse(fake.usages()[0]!.body).status_code).toBeUndefined()
   })
 
-  test('a step with no relay is counted in the spend and reports nothing', async () => {
+  test("a step with no relay is counted in the spend, at OpenCode's cost, and reports nothing", async () => {
     const fake = await started({ ...READY, token: '' })
-    fake.core.stepStarted('ses_main', 'msg_1', 'eu.anthropic.claude-haiku-5-5', 0)
-    await fake.core.stepEnded('msg_1', { input: 1_000_000, output: 0, cache: { read: 0, write: 0 } }, 1, true)
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-haiku-5-5' }, 0)
+    await fake.core.stepEnded('msg_1', { input: 1_000_000, output: 0, cache: { read: 0, write: 0 } }, 1, true, 0.5)
+    fake.core.stepStarted('ses_main', 'msg_2', { providerID: 'lab', id: 'my-finetune' }, 2)
+    await fake.core.stepEnded('msg_2', { input: 10, output: 0, cache: { read: 0, write: 0 } }, 3, true, 0)
     expect(fake.usages()).toEqual([])
-    expect(fake.core.snapshot('ses_main').spent).toBe('$0.50 · Haiku 1')
+    expect(fake.core.snapshot('ses_main').spent).toBe('$0.50 · Haiku ×1 · my-finetune ×1')
+  })
+
+  test('a cost is shown to the cent, and under half a cent as <$0.01', () => {
+    expect(formatCost(0.4438)).toBe('$0.44')
+    expect(formatCost(1.2)).toBe('$1.20')
+    expect(formatCost(0.0003)).toBe('<$0.01')
   })
 
   test("a subagent's steps are not in the spend", async () => {
     const fake = await started({ ...READY, sessions: { ses_child: { parentID: 'ses_main' } } })
     await fake.core.sessionCreated('ses_child', 'ses_main')
-    fake.core.stepStarted('ses_child', 'msg_1', 'claude-opus-5-5', 0)
-    await fake.core.stepEnded('msg_1', { input: 1000, output: 0, cache: { read: 0, write: 0 } }, 1, true)
+    fake.core.stepStarted('ses_child', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, 0)
+    await fake.core.stepEnded('msg_1', { input: 1000, output: 0, cache: { read: 0, write: 0 } }, 1, true, 1)
     expect(fake.core.snapshot('ses_child').spent).toBeNull()
   })
 
@@ -565,7 +687,7 @@ describe('usage and spend', () => {
     const fake = await started()
     await resolveOn(fake)
     fake.routes.traces = { status: 429, headers: { 'Retry-After': '30' } }
-    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', 0)
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, 0)
     await fake.core.stepEnded('msg_1', null, 1, false)
     expect(fake.core.inspect('ses_main').shared.limitedUntil).toBe(fake.clock.now() + 30_000)
   })
@@ -599,14 +721,36 @@ describe('setup', () => {
   })
 
   test('/pnyx setup defaults: the gateway, Ask and the models PNYX proposes; the key is untouched', async () => {
-    const other = { ...MAP, haiku: null }
-    const fake = await started({ stored: { map: other, url: 'http://localhost:1', behavior: 'switch' } })
+    const other = { ...MAP, 'anthropic/claude-haiku-5-5': null }
+    const fake = await started({
+      locals: [...LOCALS, google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)],
+      stored: { map: other, url: 'http://localhost:1', behavior: 'switch' },
+    })
     expect(await fake.core.command('ses_main', 'setup defaults')).toBe(
       'PNYX defaults: URL https://gateway.pnyxai.com, mode Ask, the models PNYX proposes. The API key is unchanged.',
     )
-    expect(fake.stored).toMatchObject({ map: MAP })
+    expect(fake.stored.map).toEqual({ 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') })
     expect(fake.stored.url).toBeUndefined()
     expect(fake.stored.behavior).toBeUndefined()
+  })
+
+  test('the setup lists every model OpenCode offers with its PNYX model and where it comes from', async () => {
+    const fake = await started({
+      stored: {
+        map: { 'anthropic/claude-haiku-5-5': MAP['anthropic/claude-haiku-5-5'], 'anthropic/claude-opus-5-5': null },
+      },
+      locals: [...LOCALS.slice(0, 3), ...GEMINI, google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)],
+      models: { 'anthropic/claude-sonnet-5-5': 'x-ai/grok-4.5' },
+    })
+    const listed = fake.core.snapshot('ses_main').locals.map(one => [one.key, one.pnyx?.model_name ?? null, one.source])
+    expect(listed).toEqual([
+      ['anthropic/claude-haiku-5-5', 'anthropic/claude-haiku-4.5', 'chosen'],
+      ['anthropic/claude-sonnet-5-5', 'x-ai/grok-4.5', 'option'],
+      ['anthropic/claude-opus-5-5', null, 'chosen'],
+      ['google/gemini-3.1-pro-preview', 'google/gemini-3.1-pro-preview', 'name'],
+      ['google/gemini-3-flash-preview', 'google/gemini-3-flash-preview', 'name'],
+      ['google/gemini-3.6-flash', 'google/gemini-3-flash-preview', 'suggested'],
+    ])
   })
 
   test('/pnyx balance reads the balance, and with no token makes no request', async () => {
@@ -621,9 +765,22 @@ describe('setup', () => {
     expect(none.received).toEqual([])
   })
 
-  test('/pnyx models lists the map', async () => {
-    const fake = await started()
-    expect(await fake.core.command('ses_main', 'models')).toStartWith('PNYX models, for each Claude model:\nHaiku → ')
+  test('/pnyx models lists each model OpenCode offers and the PNYX model it stands for', async () => {
+    const fake = await started({
+      ...READY,
+      locals: [...LOCALS, google('gemini-3-flash-preview', 'Gemini 3 Flash', 0.5, 3)],
+    })
+    expect(await fake.core.command('ses_main', 'models')).toBe(
+      [
+        'PNYX models, for each of your models:',
+        'Haiku (anthropic) → anthropic/claude-haiku-4.5',
+        'Sonnet (anthropic) → anthropic/claude-sonnet-4.6',
+        'Opus (anthropic) → x-ai/grok-4.5',
+        'Fable (anthropic) → deepseek/deepseek-v4.1-flash',
+        'Gemini 3 Flash (google) → google/gemini-3-flash-preview (same name)',
+        'Change them with /pnyx setup',
+      ].join('\n'),
+    )
   })
 
   test('/pnyx says the status in the band words', async () => {
@@ -653,17 +810,4 @@ test('the token never reaches the band, a notice, the status or a log', async ()
     await fake.core.command('ses_main', ''),
   ])
   expect(everything).not.toContain(TOKEN)
-})
-
-describe('modelFor', () => {
-  test('swaps the Claude part of the id in use when the provider has it', () => {
-    expect(
-      modelFor('haiku', 'eu.anthropic.claude-opus-5-5', ['eu.anthropic.claude-haiku-5-5', 'claude-haiku-5-5']),
-    ).toBe('eu.anthropic.claude-haiku-5-5')
-  })
-  test("takes the row's own id, then the first id that holds it", () => {
-    expect(modelFor('sonnet', 'gpt-5', ['claude-sonnet-5-5'])).toBe('claude-sonnet-5-5')
-    expect(modelFor('sonnet', 'gpt-5', ['z.claude-sonnet-5-5', 'a.claude-sonnet-5-5'])).toBe('a.claude-sonnet-5-5')
-    expect(modelFor('fable', 'claude-opus-5-5', ['claude-fable-5-1'])).toBeNull()
-  })
 })

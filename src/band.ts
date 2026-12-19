@@ -1,35 +1,23 @@
 import type { Snapshot } from './core'
 import { ago, inTime, PORTAL } from './core'
-import type { Behavior, Family, ModelMap } from './types'
-import { FAMILIES } from './map'
+import type { Behavior, MappedModel, ModelMap } from './types'
 
 /** One piece of the band: its words, and how to paint them. */
 export type Piece = { text: string; color?: Color; bold?: true; dim?: true }
 
-export type Color = 'green' | 'yellow' | 'red' | 'brand' | 'command' | Behavior | Family
+export type Color = 'green' | 'yellow' | 'red' | 'brand' | 'command' | Behavior
 
 const capitalized = (word: string) => word.charAt(0).toUpperCase() + word.slice(1)
-const LABELS: Record<Family, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
 
 /** PNYX's latency: up to 1 s is fine, up to 3 s slow, more is too slow. */
 export const latencyColor = (seconds: number): Color => (seconds <= 1 ? 'green' : seconds <= 3 ? 'yellow' : 'red')
 
-/** `text` cut into pieces, every Claude row's name in that row's color. */
-export function painted(text: string, base: Omit<Piece, 'text'> = {}): Piece[] {
-  return text
-    .split(/(Haiku|Sonnet|Opus|Fable)/)
-    .filter(Boolean)
-    .map(piece => {
-      const family = FAMILIES.find(one => LABELS[one] === piece)
-      return family ? { text: piece, color: family, bold: true } : { text: piece, ...base }
-    })
-}
-
 /** The band's first line, as in the original: badge, version, status, mode, model, then spent and balance. */
 export function firstLine(snapshot: Snapshot, model: string | null): Piece[] {
   const { line, version, spent } = snapshot
-  const shown = model ?? snapshot.model
-  const family = shown ? FAMILIES.find(one => shown.includes(one)) : undefined
+  const id = model ?? snapshot.model
+  // OpenCode's name for it, as the question and the last decision say it.
+  const shown = id && (snapshot.locals.find(one => one.key.endsWith(`/${id}`))?.label ?? id)
   return [
     { text: ' PNYX ', color: 'brand', bold: true },
     { text: `  v${version}`, dim: true },
@@ -44,7 +32,7 @@ export function firstLine(snapshot: Snapshot, model: string | null): Piece[] {
         ]
       : []),
     ...(line.behavior && shown
-      ? [{ text: '  Model: ', dim: true } as Piece, ...painted(family ? LABELS[family] : shown)]
+      ? [{ text: '  Model: ', dim: true } as Piece, { text: shown, bold: true } as Piece]
       : []),
     ...(line.portal ? [{ text: '  │ ', dim: true } as Piece, { text: PORTAL.replace('https://', '') } as Piece] : []),
     ...(line.command
@@ -66,14 +54,14 @@ export function secondLine(snapshot: Snapshot, now: number): Piece[] {
   if (asking && now < asking.until) {
     return [
       { text: '  ↳ ', dim: true },
-      ...painted(`Recommends ${asking.pick} · switch from ${asking.from}?`),
+      { text: `Recommends ${asking.pick} · switch from ${asking.from}?` },
       { text: ` · ${inTime(asking.until - now)}`, dim: true },
     ]
   }
   if (!lastRequest) return []
   return [
     { text: '  ↳ ', dim: true },
-    ...painted(lastRequest.text),
+    { text: lastRequest.text },
     ...(lastRequest.seconds !== null
       ? [{ text: ` · ${lastRequest.seconds} s`, color: latencyColor(Number(lastRequest.seconds)) }]
       : []),
@@ -103,24 +91,47 @@ export const MODE_OPTIONS: { value: Behavior; title: string }[] = [
 ]
 
 /**
- * The models a row's picker offers: none, the row's own, and every candidate no other
- * row has taken, so no model lands in two rows.
+ * The PNYX models one local model's picker offers: none, its own when PNYX no longer lists it,
+ * the suggested one first, then every other candidate.
  */
 export function rowOptions(
-  family: Family,
-  draft: ModelMap,
+  current: MappedModel | null,
   candidates: Snapshot['candidates'],
+  suggestion: MappedModel | null,
 ): { title: string; value: string | null }[] {
-  const current = draft[family]
-  const taken = (name: string) =>
-    FAMILIES.some(other => other !== family && draft[other]?.supplier_string === name) &&
-    name !== current?.supplier_string
-  const isListed = current !== null && candidates.some(one => one.supplier_string === current.supplier_string)
+  const isListed = (model: MappedModel) => candidates.some(one => one.supplier_string === model.supplier_string)
+  const suggested = suggestion && candidates.find(one => one.supplier_string === suggestion.supplier_string)
   return [
     { title: 'no trace', value: null },
-    ...(current && !isListed ? [{ title: `${current.model_name} (gone)`, value: current.supplier_string }] : []),
+    ...(current && !isListed(current)
+      ? [{ title: `${current.model_name} (gone)`, value: current.supplier_string }]
+      : []),
+    ...(suggested ? [{ title: `${suggested.model_name} (suggested)`, value: suggested.supplier_string }] : []),
     ...candidates
-      .filter(one => !taken(one.supplier_string))
+      .filter(one => one !== suggested)
       .map(one => ({ title: `${one.model_name} (${one.live ? 'live' : 'frozen'})`, value: one.supplier_string })),
   ]
+}
+
+type Local = Snapshot['locals'][number]
+
+/** The PNYX model a local model stands for with the setup's `draft`, and how the setup says it got it. */
+export function mappingOf(local: Local, draft: ModelMap): { model: MappedModel | null; note: string } {
+  if (local.source === 'option') return { model: local.pnyx, note: ' · set in the plugin options' }
+  if (Object.hasOwn(draft, local.key)) return { model: draft[local.key] ?? null, note: '' }
+  if (local.source === 'name') return { model: local.pnyx, note: ' · same name' }
+  if (local.source === 'suggested') return { model: null, note: ` · suggested: ${local.pnyx?.model_name}` }
+  return { model: null, note: '' }
+}
+
+/** The first-start proposal as its dialog says it: how many models go by name and how many by a suggestion, then each. */
+export function proposalText(locals: readonly Local[]): string {
+  const named = locals.filter(one => one.source === 'name')
+  const suggested = locals.filter(one => one.source === 'suggested')
+  return [
+    `${named.length} by name, ${suggested.length} suggested`,
+    ...[...named, ...suggested].map(
+      one => `${one.label} → ${one.pnyx?.model_name}${one.source === 'suggested' ? ' (suggested)' : ''}`,
+    ),
+  ].join(' · ')
 }

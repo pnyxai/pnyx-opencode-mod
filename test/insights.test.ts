@@ -2,8 +2,8 @@ import { afterAll, beforeAll, expect, test } from 'bun:test'
 
 import { fetchHttp, printable, send } from '../src/http'
 import type { Http } from '../src/http'
-import { checkHealth, fetchBalance, fetchModels, fetchScores } from '../src/insights'
-import { MODELS, SCORES } from './fixtures'
+import { checkHealth, fetchBalance, fetchModels } from '../src/insights'
+import { MODELS } from './fixtures'
 import { startGateway } from './gateway-stub'
 import type { Gateway } from './gateway-stub'
 
@@ -54,12 +54,6 @@ test('/healthz carries no token', async () => {
   expect(gateway.received.at(-1)!.headers['authorization']).toBeUndefined()
   gateway.routes.healthz = { status: 503 }
   expect(await checkHealth(fetchHttp, connection())).toBe('HTTP 503')
-})
-
-test('the leaderboard gives each model its average, and nothing when it fails', async () => {
-  expect(await fetchScores(fetchHttp, connection())).toEqual(SCORES)
-  gateway.routes.leaderboard = { status: 500 }
-  expect(await fetchScores(fetchHttp, connection())).toEqual({})
 })
 
 test('the balance reads total, plan and credit', async () => {

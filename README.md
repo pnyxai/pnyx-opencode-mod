@@ -44,23 +44,25 @@
   profile has a remote model that PNYX picks, PNYX runs it and its answer is what you
   see; that remote model's provider gets your request too. See
   [Remote models](#remote-models).
-- **Traces show the PNYX model, not the Claude one.** The request runs on Claude, but the
-  trace names the PNYX model mapped to that Claude model, until PNYX can store the real
-  one.
+- **Traces show the PNYX model your model is mapped to.** The request runs on your model,
+  but the trace names the PNYX model that stands for it, which is another model when the
+  map pairs two different names, until PNYX can store the real one.
 
 ## What it does
 
-You map each Claude model (Haiku, Sonnet, Opus, Fable) to one PNYX model. Then, for every
-request of the agent loop:
+The plugin maps each model you have in OpenCode to the PNYX model that stands for it, by
+name where PNYX lists the same model, and you confirm or change the map in `/pnyx setup`.
+Then, for every request of the agent loop:
 
-1. The plugin declares your mapped models to PNYX and sends the conversation.
+1. The plugin declares your mapped models to PNYX, at the prices OpenCode has for them,
+   and sends the conversation.
 2. PNYX answers which one it recommends, and records a trace.
 3. The plugin shows the recommendation and lets the request go on. Only the first request
    of a prompt waits for PNYX, at most 6 seconds; the tool steps that follow go on at once
    and are traced in the background.
 4. When the model answers, the plugin completes the trace with tokens and times.
 
-What happens when PNYX recommends another Claude model depends on your mode, set with
+What happens when PNYX recommends another of your models depends on your mode, set with
 `/pnyx mode` or in `/pnyx setup`:
 
 | Mode | What happens |
@@ -71,10 +73,28 @@ What happens when PNYX recommends another Claude model depends on your mode, set
 
 A decision holds for the whole prompt, so a prompt that runs many tools changes model at
 most once. Each change of model costs a fresh prompt cache on the new model. The switch
-stays inside your provider: on `anthropic` Haiku is `claude-haiku-5-5`, on Amazon Bedrock
-`eu.anthropic.claude-opus-5-5` becomes `eu.anthropic.claude-haiku-5-5`. If your provider
-has no such model, the plugin says so and keeps yours. Your session's own model never
-changes.
+stays inside your provider, since OpenCode moves a request only there, so PNYX is told only
+about the models of the request's provider: with Gemini 3.1 Pro in use, PNYX chooses among
+your Google models. Your session's own model never changes.
+
+### The model map
+
+PNYX knows its own catalogue, not your OpenCode. For each model OpenCode offers you:
+
+- **Same name:** a model PNYX lists under the same name (case, punctuation, a date or
+  `latest` aside), such as `google/gemini-3-flash-preview`, stands for itself.
+- **Suggested:** a model with no PNYX model of its name gets the closest one of its line,
+  size and generation, such as `gemini-3-flash-preview` for `gemini-3.6-flash`; none for
+  `gpt-4o` (PNYX lists GPT-5) or `gpt-5.4-mini` (PNYX lists `gpt-5.4`). A suggestion counts
+  only once you accept it: in the first-start proposal, or in `/pnyx setup`.
+- **No trace:** a model with neither, or one you set to "no trace", is not declared, so
+  PNYX never recommends it.
+
+Several of your models may stand for one PNYX model, as `gemini-3.6-flash` and
+`gemini-flash-latest` both for `gemini-3-flash-preview`. When PNYX recommends it, a model
+in use that stands for it is kept; otherwise the request moves to the one of the same name,
+else the one with the shortest id. Your choices win over names, and the `models` option
+wins over both.
 
 ## Install
 
@@ -103,8 +123,10 @@ restart` if you use the background service):
 export PNYX_TOKEN=…
 ```
 
-On first start, the TUI proposes a map from PNYX's model ranking. Accept it, or edit it
-any time with `/pnyx setup`. More configurations are in [`examples/`](examples).
+On first start, the TUI proposes a map of your OpenCode models: the ones with a PNYX model
+of the same name, and a suggestion for the ones without. Nothing is sent to PNYX until you
+accept it. Edit it any time with `/pnyx setup`. More configurations are in
+[`examples/`](examples).
 
 ### Options
 
@@ -113,7 +135,7 @@ any time with `/pnyx setup`. More configurations are in [`examples/`](examples).
 | `token` | `PNYX_TOKEN` from the environment | Your PNYX token. Use `"{env:PNYX_TOKEN}"` or `"{file:…}"`, never the token itself |
 | `url` | `https://gateway.pnyxai.com` | The PNYX URL until `/pnyx setup` saves another. Same rules: `https://`, or `http://` on localhost, no user name |
 | `remote` | `false` | Remote mode: PNYX may answer a request with a remote model of your routing profile. See [Remote models](#remote-models) |
-| `models` | none | Remote mode only. For a model OpenCode offers, keyed `provider/model`: the PNYX model it stands for, its prices in USD per million tokens, or both. See [Remote models](#remote-models) |
+| `models` | none | For a model OpenCode offers, keyed `provider/model`: the PNYX model it stands for, its prices in USD per million tokens, or both. Wins over the map. See [Prices](#prices-pnyx-sees) |
 
 Everything else (the URL you save, the mode, the map) is set in the TUI and kept in
 OpenCode's storage for this plugin, shared by every session of that server.
@@ -130,10 +152,9 @@ one of two things happens:
 
 1. **PNYX picks a local model.** It answers which one, and the request goes on to your
    provider as usual. This is all that can happen when your routing profile has no remote
-   model. What a pick of another model does depends on your mode, as above, with two
-   differences: the request PNYX answered is already built for the model in use, so a
-   switch holds from the prompt's next request; and a model of another provider is only
-   shown, since OpenCode moves a request only inside its provider.
+   model. What a pick of another model does depends on your mode, as above, with one
+   difference: the request PNYX answered is already built for the model in use, so a
+   switch holds from the prompt's next request.
 2. **PNYX picks a remote model.** PNYX runs it and streams its answer back, in your
    provider's format, and that answer is what OpenCode shows and acts on: no local model
    is called. Tool calls work as usual: OpenCode runs the tool and the next request goes
@@ -146,34 +167,9 @@ waiting for PNYX again. A 401 or a 402 stops PNYX for the session, as without re
 PNYX takes the Anthropic Messages, OpenAI Chat Completions and OpenAI Responses formats;
 a request in any other format goes straight to its provider.
 
-**Which local models PNYX sees.** Each model OpenCode offers is declared under the PNYX
-model that stands for it: the one you name in `models`, else for a Claude model on the
-`anthropic` provider the one your `/pnyx setup` map gives its family, else the PNYX model
-of the same name. A model with none is not declared, so PNYX never picks it.
-
-**Prices.** PNYX weighs each local model by its price. The plugin sends OpenCode's prices
-for the model when OpenCode has them, and the ones you set in `models` win, each on its
-own. A price left out is the one PNYX knows for the model it stands for; `0` means free,
-such as a model on your own machine. A model you set up yourself often has no price in
-OpenCode, so set it in `models`:
-
-```jsonc
-"options": {
-  "token": "{env:PNYX_TOKEN}",
-  "remote": true,
-  "models": {
-    // A model on your machine: it stands for qwen3.8-flash and costs nothing.
-    "ollama/qwen3.8-flash": { "input": 0, "output": 0, "cache": 0 },
-    // A model PNYX does not list under its own name.
-    "my-lab/finetune-7b": { "model": "qwen/qwen4-35b-a3b", "input": 0.2, "output": 0.6 },
-    // Only the PNYX model.
-    "openrouter/deepseek-v4": "deepseek/deepseek-v4.1-flash"
-  }
-}
-```
-
-The prices go in the order input, output, cache read: a price left out ends the list for
-that model, so a model with only `output` sends no price at all.
+**Which local models PNYX sees.** The same as without remote mode: your models, each under
+the PNYX model the map gives it, at the prices in [Prices](#prices-pnyx-sees). Without an
+accepted map, the models with a PNYX model of the same name.
 
 ## Features
 
@@ -182,16 +178,16 @@ that model, so a model with only `output` sends no price at all.
 Above the prompt, one band says how PNYX is doing:
 
 ```
- PNYX   v0.1.0-rc.1  Status: Connected  Mode: Ask  Model: Opus  Spent: $0.12 · Haiku 7 · Opus 3 · Balance: $24.9600
-  ↳ Switched Opus → Haiku · 1.2 s · 15 s ago
+ PNYX   v0.1.0-rc.1  Status: Connected  Mode: Ask  Model: Gemini 3.1 Pro  Spent: $0.12 · Gemini 3 Flash ×7 · Gemini 3.1 Pro ×3 · Balance: $24.9600
+  ↳ Switched Gemini 3.1 Pro → Gemini 3 Flash · 1.2 s · 15 s ago
 ```
 
 - **Version:** the plugin's version, also on the first line of `/pnyx`.
 - **Status:** green when all is well, yellow when something needs you, red when PNYX
   refused the token. When something is missing, the band names what fixes it.
 - **Mode and Model:** your mode (Observe blue, Ask amber, Switch fuchsia) and the model
-  picked in the TUI (Haiku green, Sonnet blue, Opus orange, Fable pink).
-- **Spent:** what this session's requests cost at Claude's list prices, and how many ran
+  picked in the TUI, by the name OpenCode gives it.
+- **Spent:** what this session's requests cost, as OpenCode counts it, and how many ran
   on each model.
 - **Balance:** your PNYX balance, updated with each request.
 - **Second line:** what PNYX decided for the last request, how long it took (green up to
@@ -206,11 +202,11 @@ In `ask` mode, when PNYX recommends another model, a dialog asks once per prompt
 band counts down the 30 seconds:
 
 ```
-  ↳ Recommends Haiku · switch from Opus? · 24 s
+  ↳ Recommends Gemini 3 Flash · switch from Gemini 3.1 Pro? · 24 s
 ```
 
-- **Switch to Haiku:** this prompt runs on the recommended model.
-- **Keep Opus**, Esc, or no answer within 30 seconds: the prompt keeps your model.
+- **Switch to Gemini 3 Flash:** this prompt runs on the recommended model.
+- **Keep Gemini 3.1 Pro**, Esc, or no answer within 30 seconds: the prompt keeps your model.
 
 Where no TUI shows the question within 2 seconds (`opencode run`, OpenCode Desktop), the
 prompt keeps your model without asking. There is no "for the session" choice: in
@@ -219,11 +215,11 @@ sets no `model`.
 
 ### What the session spent
 
-`Spent: $0.12 · Haiku 7 · Opus 3` is measured, not estimated: the tokens OpenCode reported
-for each request, priced at the list price of the Claude model that answered (see
-[Prices](#prices-pnyx-sees)), and how many requests ran on each model. Subagents are not
-counted. On a subscription it is what the requests are worth at list price, not what you
-pay.
+`Spent: $0.12 · Gemini 3 Flash ×7 · Gemini 3.1 Pro ×3` is measured, not estimated: the
+cost OpenCode reports for each request, from its own prices for the model and the tokens
+it used, and how many requests ran on each model. Subagents are not counted. It is
+OpenCode's figure, not your provider's bill. In remote mode a remote answer adds PNYX's
+exact charge.
 
 ### Turning it off
 
@@ -249,32 +245,41 @@ completion keeps it in the prompt so you can add the rest, and Enter again runs 
 | Command | What it does |
 |---|---|
 | `/pnyx` | The status in the band's words, with what to do for each missing piece. After a refusal it asks PNYX again |
-| `/pnyx setup` | The PNYX URL, whether the API key is set, the mode, and the map of Claude models to PNYX models |
-| `/pnyx setup defaults` | Back to the default URL, mode Ask and the models PNYX proposes. The API key stays |
+| `/pnyx setup` | The PNYX URL, whether the API key is set, the mode, and the map of your models to PNYX models |
+| `/pnyx setup defaults` | Back to the default URL, mode Ask and the map PNYX proposes. The API key stays |
 | `/pnyx mode` | Pick the mode; `/pnyx mode observe\|ask\|switch` sets it directly |
-| `/pnyx models` | Which PNYX model stands for each Claude model |
+| `/pnyx models` | Which PNYX model stands for each of your models |
 | `/pnyx balance` | Your PNYX balance: total, plan and credit |
 | `/pnyx off`, `/pnyx on` | Stop or resume sending, for this session |
 | `/pnyx off project`, `/pnyx on project` | Stop or resume sending from this project, in later sessions too |
 
 ## Prices PNYX sees
 
-PNYX scores each model partly by cost. The request runs on Claude, not on the PNYX model a
-row is mapped to, so the plugin sends PNYX the list price of the Claude model each row
-stands for. The prices live in `src/prices.ts`, the same table as the Claude Code mod.
-USD per million tokens:
+PNYX weighs each model partly by its price. The request runs on your model, not on the
+PNYX model it is mapped to, so the plugin sends PNYX your model's price: OpenCode's base
+price for the model (not its price for long contexts), and the ones you set in `models`
+win, each on its own. A price left out is the one PNYX knows for the PNYX model; `0` means free, such
+as a model on your own machine. A model you set up yourself often has no price in
+OpenCode, so set it in `models`, in USD per million tokens:
 
-| Row | Claude model | Context (tokens) | Input | Output | Cache read |
-|---|---|---|---|---|---|
-| Haiku | `claude-haiku-5-5` | 0 to 100,000 | 0.10 | 0.50 | 0.01 |
-| Haiku | `claude-haiku-5-5` | over 100,000 | 0.50 | 2.50 | 0.05 |
-| Sonnet | `claude-sonnet-5-5` | any | 2 | 10 | 0.10 |
-| Opus | `claude-opus-5-5` | any | 4 | 20 | 0.20 |
-| Fable | `claude-fable-5-2` | any | 8 | 40 | 0.20 |
+```jsonc
+"options": {
+  "token": "{env:PNYX_TOKEN}",
+  "models": {
+    // A model on your machine: it stands for qwen3.8-flash and costs nothing.
+    "ollama/qwen3.8-flash": { "input": 0, "output": 0, "cache": 0 },
+    // A model PNYX does not list under its own name.
+    "my-lab/finetune-7b": { "model": "qwen/qwen4-35b-a3b", "input": 0.2, "output": 0.6 },
+    // Only the PNYX model.
+    "openrouter/deepseek-v4": "deepseek/deepseek-v4.1-flash"
+  }
+}
+```
 
-The context length is the input of the session's last answer. Source: Anthropic's list
-prices as of 2026-11-03; Haiku's cache reads are assumed at a tenth of input. "Spent" uses
-the same table, with cache writes at 1.25 times input.
+The prices go in the order input, output, cache read: a price left out ends the list for
+that model, so a model with only `output` sends no price at all. When several of your
+models stand for one PNYX model, PNYX gets the price of the model in use, else of one of
+its provider.
 
 ## Development
 

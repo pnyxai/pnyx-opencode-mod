@@ -7,14 +7,19 @@ import { describe, expect, test } from 'bun:test'
 
 import { SEEN_MS } from '../src/core'
 import type { Outgoing } from '../src/core'
-import { proposeMap } from '../src/map'
-import { MODELS, SCORES } from './fixtures'
+import { toMapped } from '../src/map'
+import type { MappedModel } from '../src/types'
+import { MODELS } from './fixtures'
 import { recommends, remoteAnswer } from './gateway-stub'
 import { fakeOpenCode, flush } from './harness'
 import type { Fake, World } from './harness'
 
-const MAP = proposeMap(MODELS, SCORES)!
-const TAG = { haiku: MAP.haiku!.supplier_string.replace('external_', '') }
+const pnyx = (name: string): MappedModel => toMapped(MODELS.find(one => one.model_name === name) as MappedModel)
+/** The user's map for the harness's Anthropic models; the ollama one goes by its name. */
+const HAIKU = pnyx('anthropic/claude-haiku-4.5')
+const OPUS = pnyx('x-ai/grok-4.5')
+const MAP = { 'anthropic/claude-haiku-5-5': HAIKU, 'anthropic/claude-opus-5-5': OPUS }
+const TAG = { haiku: 'claude-haiku-4.5', opus: 'grok-4.5' }
 const TOKENS = { input: 10, output: 5, cache: { read: 0, write: 0 } }
 
 const REMOTE: World = { stored: { map: MAP, behavior: 'switch' }, remote: true }
@@ -51,7 +56,7 @@ async function requestOn(
     model: { providerID: 'anthropic', id: model },
   })
   const response = await fake.core.request(anthropicRequest(sessionID, resolved.id))
-  fake.core.stepStarted(sessionID, message, resolved.id, fake.clock.now())
+  fake.core.stepStarted(sessionID, message, resolved, fake.clock.now())
   return { resolved, response }
 }
 
@@ -96,8 +101,8 @@ describe('a profile with a remote model: PNYX runs it and answers', () => {
     expect(sent!.headers['pnyx-supplier-allow']).toBeUndefined()
     expect(sent!.headers['pnyx-local-suppliers']).toBe(
       [
-        `${TAG.haiku};${MAP.haiku!.max_model_len};1;5;0.1`,
-        `${MAP.opus!.supplier_string.replace('external_', '')};${MAP.opus!.max_model_len};5;25;0.5`,
+        `${TAG.opus};${OPUS.max_model_len};5;25;0.5`,
+        `${TAG.haiku};${HAIKU.max_model_len};1;5;0.1`,
         'qwen3.8-flash;1000000',
       ].join(','),
     )
@@ -108,11 +113,11 @@ describe('a profile with a remote model: PNYX runs it and answers', () => {
     await requestOn(fake)
     await fake.core.stepEnded('msg_1', TOKENS, fake.clock.now() + 500, true)
     const { session, shared } = fake.core.inspect('ses_main')
-    expect(session.spend).toEqual({ cost: 0.004, requests: { remote: 1 } })
+    expect(session.spend).toEqual({ cost: 0.004, requests: {}, remote: 1 })
     expect(session.relays).toMatchObject({ remote: 1, recommended: 0 })
     expect(shared.balance).toBe('24.95')
     expect(fake.usages()).toEqual([])
-    expect(fake.core.snapshot('ses_main').spent).toBe('<$0.01 · Remote 1')
+    expect(fake.core.snapshot('ses_main').spent).toBe('<$0.01 · Remote ×1')
   })
 
   test("a step OpenCode starts before the hook runs still gets the hook's answer", async () => {
@@ -123,10 +128,10 @@ describe('a profile with a remote model: PNYX runs it and answers', () => {
       kind: 'primary',
       model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
     })
-    fake.core.stepStarted('ses_main', 'msg_1', 'claude-opus-5-5', fake.clock.now())
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, fake.clock.now())
     await fake.core.request(anthropicRequest())
     await fake.core.stepEnded('msg_1', TOKENS, fake.clock.now() + 500, true)
-    expect(fake.core.inspect('ses_main').session.spend).toEqual({ cost: 0.004, requests: { remote: 1 } })
+    expect(fake.core.inspect('ses_main').session.spend).toEqual({ cost: 0.004, requests: {}, remote: 1 })
     expect(fake.usages()).toEqual([])
   })
 
@@ -206,7 +211,7 @@ describe('a profile with no remote model: PNYX recommends a local one', () => {
   test('the model in use is confirmed', async () => {
     const fake = await started({
       ...REMOTE,
-      routes: { relay: recommends(MAP.opus!.supplier_string.replace('external_', '')) },
+      routes: { relay: recommends(TAG.opus) },
     })
     await requestOn(fake)
     expect(fake.last()).toBe('Confirms Opus 5.5')

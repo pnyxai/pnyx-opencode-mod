@@ -1,15 +1,12 @@
-import type { Family, MappedModel } from './types'
 import { headerOf, messageOf, parse, printable, retryAfterMs, send } from './http'
-import { formatPrice, priceOf, ROW_MODELS } from './prices'
+import { nameOf, suppliersOf } from './map'
+import type { Row } from './map'
 import { redactedDeep } from './redact'
 import type { Answer, Connection, Http } from './http'
 
 /** PNYX's default limit for a request body. */
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 const SIDECAR = { 'Pnyx-Sidecar-Request': 'true' }
-
-/** A mapped model and the row it fills. */
-export type Declared = { family: Family; model: MappedModel }
 
 export type Relayed =
   /** `tag` is the recommended model, as `supplier_string` without `external_`. */
@@ -58,8 +55,6 @@ export type Tokens = { input: number; output: number; reasoning?: number; cache:
 
 type Block = Record<string, unknown>
 type Message = { role: 'user' | 'assistant'; content: string | Block[] }
-
-export const nameOf = (model: Pick<MappedModel, 'supplier_string'>) => model.supplier_string.replace(/^external_/, '')
 
 /**
  * One stored message as the Anthropic Messages API would carry it, the way OpenCode turns
@@ -128,15 +123,6 @@ export function buildPayload(messages: readonly Stored[], known: readonly string
   return JSON.stringify({ model: 'PNYX/router', messages: conversation })
 }
 
-/** The input of the session's last answer, as its context length; 0 before the first. */
-export function contextTokensOf(messages: readonly Stored[]): number {
-  const last = messages.findLast(
-    (message): message is Extract<Stored, { type: 'assistant' }> =>
-      message.type === 'assistant' && message.tokens !== undefined,
-  )
-  return last?.tokens ? last.tokens.input + last.tokens.cache.read + last.tokens.cache.write : 0
-}
-
 export function readAnswer(answer: Answer): Relayed {
   if ('error' in answer) return { kind: 'failed', message: answer.error }
 
@@ -171,7 +157,7 @@ export function readAnswer(answer: Answer): Relayed {
 export async function relay(
   http: Http,
   connection: Connection,
-  rows: readonly Declared[],
+  rows: readonly Row[],
   messages: readonly Stored[],
   sessionID: string,
 ): Promise<Relayed> {
@@ -179,17 +165,11 @@ export async function relay(
 
   if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) return { kind: 'too-large' }
 
-  // The last answer's input stands for this request's size; a fresh session has none yet.
-  const tokens = contextTokensOf(messages)
   const headers = {
     ...SIDECAR,
-    'Pnyx-Local-Suppliers': rows
-      .map(
-        ({ family, model }) =>
-          `${nameOf(model)};${model.max_model_len};${formatPrice(priceOf(ROW_MODELS[family], tokens))}`,
-      )
-      .join(','),
-    'Pnyx-Supplier-Allow': rows.map(({ model }) => nameOf(model)).join(','),
+    'Pnyx-Local-Suppliers': suppliersOf(rows),
+    // Only the declared models: without it, PNYX may run a remote one and charge for it.
+    'Pnyx-Supplier-Allow': [...new Set(rows.map(row => nameOf(row.pnyx)))].join(','),
     'x-claude-code-session-id': sessionID,
   }
 

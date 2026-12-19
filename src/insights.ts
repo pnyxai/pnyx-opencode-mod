@@ -58,17 +58,6 @@ export async function checkHealth(http: Http, { url, agent }: Connection): Promi
   return answer.status === 200 ? null : `HTTP ${answer.status}`
 }
 
-/** Average score per `supplier_string`; empty when the leaderboard fails. */
-export async function fetchScores(http: Http, connection: Connection): Promise<Record<string, number>> {
-  const answer = await get(http, connection, '/insights/leaderboard')
-
-  if ('failure' in answer) return {}
-
-  const rows = Object.values(answer.body as Record<string, { supplier_string: string; average: number }>)
-
-  return Object.fromEntries(rows.map(row => [row.supplier_string, row.average]))
-}
-
 export type Balance =
   | { kind: 'read'; total: number; plan: number; credit: number }
   | { kind: 'refused'; reason: string }

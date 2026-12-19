@@ -5,20 +5,21 @@ export type Model = {
   live: boolean
 }
 
-export type Family = 'haiku' | 'sonnet' | 'opus' | 'fable'
-
-/** What the mod does when PNYX recommends another Claude model. */
+/** What the mod does when PNYX recommends another model. */
 export type Behavior = 'observe' | 'ask' | 'switch'
 
 export type MappedModel = Pick<Model, 'model_name' | 'supplier_string'> & { max_model_len: number }
 
-/** `null`: the user chose no trace for that family. */
-export type ModelMap = Record<Family, MappedModel | null>
+/**
+ * What the user chose for each OpenCode model, by `provider/model`: the PNYX model it stands
+ * for, or null for none. A model left out follows the `models` option, then its name.
+ */
+export type ModelMap = Record<string, MappedModel | null>
 
 export type Change = {
   model_name: string
   supplier_string: string
-  kind: 'gone' | 'repeated'
+  kind: 'gone'
 }
 
 /** `reason` is PNYX's own message for a 401 or a 402. */
@@ -70,8 +71,8 @@ export type Shared = {
 export type SessionState = {
   /** `/pnyx off` for this session, or `/pnyx off project` for the project it runs in. */
   off: 'session' | 'project' | null
-  /** What this session's main requests cost at list price, and how many ran on each row. */
-  spend: { cost: number; requests: Partial<Record<Family | 'remote', number>> }
+  /** What this session's main requests cost at OpenCode's prices, how many ran on each model, by its name, and how many a remote model answered. */
+  spend: { cost: number; requests: Record<string, number>; remote: number }
   /** Why PNYX refused every relay of this session, if it did. */
   stopped: string | null
   /** The stop is one that `/pnyx` cannot see fixed: a charge, or the profile. */
@@ -87,7 +88,7 @@ export type SessionState = {
   asking: Asking | null
   /** The model the mod moved this session from and to, so a session with no model of its own does not stay moved. */
   moved: { from: string; to: string } | null
-  /** The model of the session's last main request, as `claude-opus-5-5`. */
+  /** The model of the session's last main request, as `gemini-3-flash-preview`. */
   model: string | null
 }
 

@@ -7,7 +7,17 @@
   routing profile has a remote model and PNYX picks it, PNYX runs it and its answer goes
   to the chat with no local call, tool calls included. Otherwise the request goes on to
   its provider and a local pick applies from the prompt's next request.
-- `models` option: the PNYX model and prices of each local model, by `provider/model`.
+- The model map is of your own OpenCode models, in place of the four Claude rows: each one
+  stands for the PNYX model of its name, or the closest one once you accept it, and is
+  declared to PNYX at OpenCode's base prices. Several of your models may stand for one PNYX
+  model. A suggestion keeps the line, size and generation of your model. Only the models
+  of the request's provider are declared, since OpenCode moves a request only inside its
+  provider. A map of the four rows is
+  offered again as a new proposal.
+- "Spent" is the cost OpenCode reports for each request, under OpenCode's name for the
+  model, in place of Claude's list prices.
+- `models` option: the PNYX model and prices of each local model, by `provider/model`, in
+  both modes.
 
 ## 0.1.0
 

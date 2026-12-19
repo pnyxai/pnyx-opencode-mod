@@ -3,7 +3,7 @@
  * mod calls, as PNYX answered on 2026-12-17 and 2026-12-18 (`fixtures.ts`), keeps what it
  * received, and can be told to answer otherwise. It never forwards anything.
  */
-import { LEADERBOARD, MODELS } from './fixtures'
+import { MODELS } from './fixtures'
 
 /** `then`: the route's answer from the next request on, once this one was given. */
 export type Reply = {
@@ -18,7 +18,6 @@ export type Received = { method: string; path: string; headers: Record<string, s
 
 export type Routes = {
   models: Reply
-  leaderboard: Reply
   healthz: Reply
   relay: Reply
   traces: Reply
@@ -109,7 +108,6 @@ export function remoteAnswer({
 
 export const DEFAULT_ROUTES: Routes = {
   models: { status: 200, body: MODELS, headers: { 'Pnyx-Budget-Total-Usd': '24.96' } },
-  leaderboard: { status: 200, body: LEADERBOARD },
   healthz: { status: 200, body: { status: 'ok' } },
   relay: recommends('deepseek-v4.1-flash'),
   traces: { status: 200, body: { ok: true } },
@@ -121,7 +119,6 @@ export const DEFAULT_ROUTES: Routes = {
 
 const routeOf = (path: string): keyof Routes | null => {
   if (path.startsWith('/insights/models')) return 'models'
-  if (path.startsWith('/insights/leaderboard')) return 'leaderboard'
   if (path === '/healthz') return 'healthz'
   if (/^\/relay\/text-generation\/v1\/(messages|chat\/completions|responses)$/.test(path)) return 'relay'
   if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'

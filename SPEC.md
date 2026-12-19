@@ -12,10 +12,10 @@ looked. A statement without a label is a decision or what the code does.
 
 ## 1. Goal
 
-Anyone with a PNYX account adds the plugin, sets a token, and says which PNYX model stands
-for each of Claude's Haiku, Sonnet, Opus and Fable. From then on PNYX sees every request
-of OpenCode's agent loop, says which of those four it recommends, and keeps a trace with
-tokens and times. When the recommendation is not the model in use, the plugin shows it,
+Anyone with a PNYX account adds the plugin, sets a token, and confirms which PNYX model
+stands for each model they have in OpenCode, which the plugin finds by name where it can.
+From then on PNYX sees every request of OpenCode's agent loop, says which of those models
+it recommends, and keeps a trace with tokens and times. When the recommendation is not the model in use, the plugin shows it,
 asks, or switches, as the user prefers. Setup must be the easiest part, and the plugin
 never breaks a session because of PNYX. Out of scope: privacy filtering, trimming the
 conversation itself, sending the model's answer text, a separate sidecar process or
@@ -52,8 +52,9 @@ proxy, running PNYX models, and OpenCode Desktop's GUI.
 - **Requests to PNYX use `fetch` with `redirect: "manual"`**, so the token never follows a
   redirect (PNYX redirects `/insights/models/` to plain HTTP, **tested** by the Claude
   Code mod), and time out after 10 s. All of them go through `send()` in `http.ts`.
-- **Rows are priced at their Claude model** (3.4), from `src/prices.ts`, the Claude Code
-  mod's table.
+- **Models are priced at OpenCode's prices** (3.4): what OpenCode pays for the model that
+  runs, not a list kept in the plugin. The Claude Code mod kept a table because Claude Code
+  gives a mod none; OpenCode gives one for every model.
 
 ## 3. Behaviour
 
@@ -93,29 +94,58 @@ only if the start check was the one refused.
 
 ### 3.2 The model map
 
-PNYX has no Haiku, Sonnet, Opus or Fable. It needs to know which of **its** models stands
-for each, and it answers with one of those names. `map.ts` is the Claude Code mod's:
+PNYX knows its catalogue, not the user's OpenCode, and it answers with one of its own
+names. The map says which PNYX model stands for each model OpenCode offers (a local
+model): every enabled model of `ctx.model.list()`, with its name and its base price
+(**read**, `@opencode/schema` `model.d.ts`). OpenCode may list a provider's models only
+some time after the plugin loads (**tested**: at load, a fake Anthropic provider's models
+were missing and only the keyless `opencode` ones were listed), so the list is read again
+for every request and every time a TUI asks for the state; when a read fails, the last
+list stays (unit-tested).
 
-- Four rows, least capable first: Haiku, Sonnet, Opus, Fable.
-- Candidates: every model whose `supplier_string` starts with `external_`, live or frozen,
-  with a context length; PNYX's own router left out.
-- No model in two rows: the server refuses to save one, and the TUI's picker hides in each
-  row the models chosen in the others.
-- Each row is saved as `{ model_name, supplier_string, max_model_len }`.
+- Candidates: every PNYX model whose `supplier_string` starts with `external_`, live or
+  frozen, with a context length; PNYX's own router left out.
+- A local model takes, in order: the PNYX model the `models` option names for it; the one
+  the user saved for it (`null`: none); the PNYX model of the same name, compared without
+  provider, case, punctuation, a date or `latest`.
+- A **suggestion** is for a local model with none of these: the PNYX model of the same
+  line (first word) whose every word, release words such as `preview` aside, the local
+  name has, of the same size (`8b`, `a3b`, `mini`, `pro`…) and, when both names have a
+  version, the same major one; of those, the one sharing the most of the name, a live one
+  first (`gemini-3-flash-preview` for `gemini-3.6-flash`; none for `claude-opus-5-5`, since
+  no PNYX model is an Opus, for `claude-haiku-5-5`, since PNYX lists Haiku 4.5, or for
+  `gpt-5.4-mini`). Another size or generation runs and costs otherwise, so PNYX would judge
+  a model that does not run. It is declared only once the user accepts it.
+- Several local models may stand for one PNYX model (`gemini-3.6-flash` and
+  `gemini-flash-latest` for `gemini-3-flash-preview`). A recommended name means, in order
+  (`rowOfTag`): the model in use, when it stands for it; else one of the request's
+  provider, the one of the same name first, then the shortest id (an alias over a dated
+  one); else one of another provider. Rows are declared in that order (`byChoice`), so a
+  PNYX model several stand for goes at the prices of the one a switch would run.
+- The map is saved by `provider/model`, each entry `{ model_name, supplier_string,
+  max_model_len }` or `null`. A model with no entry follows its name, so a model OpenCode
+  adds later is declared by name without a new save.
 
-**First start.** With a token and no map, the server builds a proposal (`proposeMap`, the
-leaderboard read only for this). The TUI offers it in a dialog when a session opens:
-[Use it] [Edit] [Not now]. "Not now", Esc, or no TUI saves nothing; the next session
-offers it again. A session that is off is not offered it. `/pnyx setup defaults` forgets
-the stored URL and mode, checks PNYX, and saves the map PNYX proposes; it never touches
-the token.
+Measured on 2026-12-19 against the catalogue of `gateway.pnyxai.com` (43 candidates) and
+the 126 models OpenCode 2.6.4 lists for Anthropic, Google, OpenAI and its own free ones:
+8 matched by name, and 35 with the suggestions; of the 18 Google models, 9 (**tested**).
 
-**Later starts.** A mapped model gone from PNYX, or one model in two rows, is offered once
-per TUI in a dialog [Update] [Keep as is]. "Keep as is" silences that change; if it clears
-and comes back, it is offered again. A frozen model is no change.
+**First start.** With a token and no map, the server builds a proposal (`proposeMap`): every
+local model the option leaves to the map, with its name match or its suggestion. The TUI
+offers it in a dialog when a session opens: [Use it] [Edit] [Not now]. "Use it" saves it,
+suggestions included. "Not now", Esc, or no TUI saves nothing; the next session offers it
+again. A session that is off is not offered it. Nothing is relayed before a map is saved.
+`/pnyx setup defaults` forgets the stored URL and mode, checks PNYX, and saves the map PNYX
+proposes; it never touches the token.
 
-Only mapped rows are declared, and a model gone from PNYX is left out while PNYX lists
-models. Requests are relayed while at least one row is declared, whatever model the
+**Later starts.** A mapped model gone from PNYX is offered once per TUI in a dialog
+[Update] [Keep as is]. "Keep as is"
+silences that change; if it clears and comes back, it is offered again. A frozen model is
+no change.
+
+Only local models with a PNYX model are declared, and only those of the request's provider:
+OpenCode moves a request only inside its provider (3.6), so PNYX would otherwise recommend
+models nobody can switch to. One gone from PNYX is left out while PNYX lists models. Requests are relayed while at least one is declared, whatever model the
 session uses.
 
 ### 3.3 Which sessions send
@@ -141,16 +171,19 @@ not relayed.
 |---|---|
 | `Authorization` | `Bearer <token>` |
 | `Pnyx-Sidecar-Request` | `true` |
-| `Pnyx-Local-Suppliers` | per declared row `<name>;<max_model_len>;<input>;<output>;<cache read>`, comma-separated |
-| `Pnyx-Supplier-Allow` | the same names, comma-separated |
+| `Pnyx-Local-Suppliers` | per declared PNYX model `<name>;<max_model_len>[;<input>[;<output>[;<cache read>]]]`, comma-separated |
+| `Pnyx-Supplier-Allow` | the same names, comma-separated, so PNYX never runs a remote model here |
 | `x-claude-code-session-id` | the id of the session's root (a subagent's parent, up to the top) |
 | `User-Agent` | `pnyx-opencode-mod/<version> opencode/<version>`, on every request to PNYX |
 | body | `{ "model": "PNYX/router", "messages": [...] }` |
 
-`<name>` is `supplier_string` without `external_`. Prices are USD per million tokens of
-the Claude model the row stands for (`ROW_MODELS`, `PRICES`), picked by context length:
-the input of the session's last answer (input + cache read + cache write of the last
-stored assistant message); a fresh session goes at the first range.
+`<name>` is `supplier_string` without `external_`, once each. Prices are USD per million
+tokens of the local model: the `models` option's, else OpenCode's base price (the `cost`
+entry with no context `tier`, **read** in `@opencode/schema` `model.d.ts`; a model whose
+price rises past a context length is sent at its lower price), each on its own, stopping
+at the first one missing; a price left out is the one PNYX knows (**read** in the gateway's
+code). A PNYX model that several local models stand for goes at the price of the model in
+use, else of one of its provider.
 
 **What is sent.** The session's stored messages (`ctx.session.context`), turned into
 Anthropic messages the way OpenCode turns them into a model request (**read**,
@@ -172,7 +205,8 @@ A body over 4 MiB, PNYX's default limit, is not sent and is counted.
 
 **The answer.** A good one is 200 with `Pnyx-Local-Request: true` and the trace id in
 `Pnyx-Trace-Router`. The recommendation is in the body, as `relay_data.model_tag`
-(**tested** by the Claude Code mod), matched to a row by name.
+(**tested** by the Claude Code mod), matched by name to a declared local model as 3.2
+says.
 
 ### 3.5 Which answers stop relays and which are counted
 
@@ -195,15 +229,15 @@ The mode is `observe`, `ask` (the default) or `switch`, kept in storage.
 
 | PNYX recommends | `observe` | `ask` | `switch` |
 |---|---|---|---|
-| the row in use | "Confirms Opus" | same | same |
-| another row | shown only | the user is asked; the answer decides | the request goes out on it, with a notice |
-| a row the provider does not offer | "… which `<provider>` does not offer · kept …" | same | same |
-| a model not in the map, or nothing | shown; unchanged | same | same |
+| the model in use | "Confirms Gemini 3.1 Pro" | same | same |
+| another model of the request's provider | shown only | the user is asked; the answer decides | the request goes out on it, with a notice |
+| a model of another provider (remote mode only, 3.11) | "… (`<provider>`) · kept …, another provider" | same | same |
+| a name no local model stands for, or nothing | shown; unchanged | same | same |
 
-**Switching** sets `event.model` to the row's model in the request's own provider, since
-the hook accepts no other provider (**read**, `runner/model.ts:143`): the id in use with
-its Claude part swapped (`eu.anthropic.claude-opus-5-5` → `eu.anthropic.claude-haiku-5-5`),
-else the row's own id, else the first id that holds it (`modelFor`, unit-tested). The
+Models are named as OpenCode names them. **Switching** sets `event.model` to the local
+model's id, in the request's own provider, since the hook accepts no other provider
+(**read**, `runner/model.ts:143`; **tested** with a probe plugin: a move from an Anthropic
+model to a Google one ended the prompt with "Model unavailable"). The
 request and its records use the new model; the session keeps its selection (**read**,
 **tested**). A session with no model of its own starts each step on its last step's model
 (**tested**), so when a new prompt starts on the model the plugin moved it to, the plugin
@@ -214,13 +248,14 @@ child session with `parentID` (**tested**): its requests are relayed and traced,
 wait and never decide.
 
 **Waiting.** The first request of a prompt waits for PNYX up to 6 s. An answer in time
-that maps to a row decides the prompt; its later requests keep that decision, do not
+that names a local model decides the prompt; its later requests keep that decision, do not
 wait, and are relayed in the background. With no answer in 6 s the request goes on
 unchanged and is counted as late; a late answer is shown and decides nothing.
 
 **Asking.** One question per prompt. The server emits the RPC event `ask`; a TUI showing
 that session (or one of its subagents) answers `seen` and opens a dialog "PNYX recommends
-Haiku · switch from Opus?" with [Switch to Haiku] [Keep Opus], while the band counts down
+Gemini 3 Flash · switch from Gemini 3.1 Pro?" with [Switch to Gemini 3 Flash] [Keep Gemini
+3.1 Pro], while the band counts down
 (**tested** in `tmux`). Esc keeps the model. Left unanswered for 30 s, the TUI closes the
 dialog and the server keeps the model ("ignored"). If no TUI says `seen` within 2 s
 (`opencode run`, Desktop), the request goes on unasked ("nobody to ask"). There is no
@@ -258,14 +293,14 @@ bound to the next `step.started` of its session, and when the step ends:
 
 ### 3.10 What the session spent
 
-The band and `/pnyx` show "Spent: $0.12 · Haiku 7 · Opus 3": what the session's main
-requests (not subagents) cost at list price, and how many ran on each model. Every main
-step counts, also those PNYX is not asked about. Each is priced with the tokens OpenCode
-reported, at the Claude model the step ran on (`claudeModelIn`, so a provider's id such
-as `eu.anthropic.claude-haiku-5-5` is priced as `claude-haiku-5-5`), cache writes at 1.25
-times input (OpenCode does not split one-hour writes). A model missing from the table is
-priced as the newest of its row; one of no row is not counted. The band hides the figure
-while the session is off or refused.
+The band and `/pnyx` show "Spent: $0.12 · Gemini 3 Flash ×7 · Gemini 3.1 Pro ×3": what
+the session's main requests (not subagents) cost, and how many ran on each model, by
+OpenCode's name for it. Every main step counts, also those PNYX is not asked about. The
+cost is `session.step.ended`'s own `cost` (**read**, `@opencode/schema`
+`event-manifest.d.ts`), which OpenCode works out from its prices and the step's tokens,
+reasoning at the output price (**read**, `@opencode/ai` `cost.js`). In remote mode a remote
+answer adds `Pnyx-Cost-Usd`. The band hides the figure while the session is off or
+refused.
 
 ### 3.11 Remote mode
 
@@ -300,15 +335,10 @@ There is no `Pnyx-Supplier-Allow`: a request's allow list wins over the profile'
 so it would keep remote models out (**read** in the gateway's
 code). The prices are optional segments, USD per million tokens, input, output,
 cache read; a segment left out keeps the price PNYX knows for that model, `0` is free
-(**read** in the gateway's code). The plugin sends the `models` option's prices,
-else OpenCode's (`cost[0]` of the model), each on its own, and stops at the first one
-missing.
+(**read** in the gateway's code). The prices are those of 3.4.
 
-**Which local models.** Every enabled model of `ctx.model.list()`, under the PNYX model
-that stands for it: the `models` option's, else (a Claude model on `anthropic`) the saved
-map's row for its family, else the PNYX model of the same name, compared without
-provider, case, punctuation, date or `latest`. A model with none is not declared. One
-PNYX name is declared once.
+**Which local models.** Those of 3.2, under the PNYX model the map gives them; without a
+saved map, the ones with a PNYX model of the same name. One PNYX name is declared once.
 
 **The answer**, read as Iris Sidecar reads it (**read**, `pnyxai/iris-sidecar` `ab1785c`,
 `src/relay.rs` L946-958):
@@ -347,7 +377,6 @@ any answer or error before it is read.
 | Call | Token | When |
 |---|---|---|
 | `GET /insights/models?service=text-generation` | yes | plugin load, each new top-level session, a URL saved, `/pnyx` after a refusal, `/pnyx setup defaults` |
-| `GET /insights/leaderboard` | yes | a start without a map, `/pnyx setup defaults` |
 | `GET /healthz` | no | every 60 s |
 | `POST /relay/text-generation/v1/messages` | yes | each agent-loop request |
 | `POST /traces/{id}/update-usage` | yes | after each relayed request ends |
@@ -383,7 +412,10 @@ any answer or error before it is read.
 
 ## 7. Known limits
 
-- **Traces name the mapped PNYX model**, not the Claude model that ran.
+- **Traces name the mapped PNYX model**, not the local model that ran.
+- **A name match needs PNYX's catalogue.** While `/insights/models` fails, only the models
+  saved in the map are declared, not those that follow their name or the `models` option
+  (unit-tested); the proposal saves every match, so this touches models added later.
 - **`experimental.*` hooks.** `experimental.model.resolve` and `experimental.step` may
   change name or shape in a later OpenCode; the plugin is pinned to 2.6.4.
 - **`opencode run --standalone` ends with its server**, so its last trace may get no

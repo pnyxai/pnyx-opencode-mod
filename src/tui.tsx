@@ -4,13 +4,12 @@ import { TextAttributes } from '@opentui/core'
 import { createSignal, For, Show } from 'solid-js'
 import { createStore } from 'solid-js/store'
 
-import { firstLine, MODE_OPTIONS, rowOptions, secondLine, typedOf } from './band'
+import { firstLine, mappingOf, MODE_OPTIONS, proposalText, rowOptions, secondLine, typedOf } from './band'
 import type { Color, Piece } from './band'
-import { describeMap } from './core'
 import type { Snapshot } from './core'
-import { FAMILIES } from './map'
+import { toMapped } from './map'
 import { Pnyx } from './rpc'
-import type { Family, MappedModel, ModelMap } from './types'
+import type { ModelMap } from './types'
 
 /** PNYX's violet, from its logo, and a lighter one for a command to type. */
 const BRAND = '#7209B7'
@@ -23,12 +22,8 @@ const COLORS: Record<Color, string> = {
   observe: '#0EA5E9',
   ask: '#EAB308',
   switch: '#D946EF',
-  haiku: '#4ADE80',
-  sonnet: '#60A5FA',
-  opus: '#FB923C',
-  fable: '#F472B6',
 }
-const LABELS: Record<Family, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
+const MODELS_CATEGORY = 'Models: which PNYX model stands for each of yours?'
 /** What the server answers in words, or why it did not save. */
 type Said = { text: string }
 type Saved = { error: string | null }
@@ -105,17 +100,10 @@ export default Plugin.define({
     async function openSetup(sessionID: string | null): Promise<void> {
       let snapshot = await refresh(sessionID)
       if (!snapshot) return say('PNYX is not loaded on this server.')
-      let draft: ModelMap = structuredClone(
-        snapshot.saved ?? { haiku: null, sonnet: null, opus: null, fable: null },
-      ) as ModelMap
+      let draft: ModelMap = structuredClone(snapshot.saved ?? {})
       for (;;) {
-        const isSaved = JSON.stringify(draft) === JSON.stringify(snapshot.saved)
-        const repeated = FAMILIES.filter(family =>
-          FAMILIES.some(
-            other =>
-              other !== family && draft[other] && draft[other]?.supplier_string === draft[family]?.supplier_string,
-          ),
-        )
+        const how = (local: Snapshot['locals'][number]) => mappingOf(local, draft)
+        const isSaved = snapshot.saved !== null && JSON.stringify(draft) === JSON.stringify(snapshot.saved)
         const choice = await context.ui.dialog.select<string>({
           title: 'PNYX setup',
           options: [
@@ -127,23 +115,31 @@ export default Plugin.define({
               description: snapshot.keyState === 'Set' ? undefined : 'set PNYX_TOKEN and restart OpenCode',
             },
             { title: `Mode: ${snapshot.behavior}`, value: 'mode', category: 'Mode' },
-            ...(snapshot.candidates.length > 0
+            ...(snapshot.candidates.length > 0 && snapshot.locals.length > 0
               ? [
-                  ...FAMILIES.map(family => ({
-                    title: `${LABELS[family]} → ${draft[family]?.model_name ?? 'no trace'}`,
-                    value: family,
-                    category: 'Models: which PNYX model stands for each Claude model?',
-                  })),
+                  ...snapshot.locals.map(local => {
+                    const { model, note } = how(local)
+                    return {
+                      title: `${local.label} → ${model?.model_name ?? 'no trace'}`,
+                      value: `model:${local.key}`,
+                      category: MODELS_CATEGORY,
+                      description: `${local.providerID}${note}`,
+                      disabled: local.source === 'option',
+                    }
+                  }),
                   {
-                    title: repeated.length > 0 ? 'In two rows: change one to save' : isSaved ? '✓ Saved' : 'Save',
+                    title: isSaved ? '✓ Saved' : 'Save',
                     value: 'save',
-                    category: 'Models: which PNYX model stands for each Claude model?',
-                    disabled: repeated.length > 0 || isSaved,
+                    category: MODELS_CATEGORY,
+                    disabled: isSaved,
                   },
                 ]
               : [
                   {
-                    title: `PNYX models are not available: ${snapshot.checkText}`,
+                    title:
+                      snapshot.locals.length === 0
+                        ? 'OpenCode offers no models yet'
+                        : `PNYX models are not available: ${snapshot.checkText}`,
                     value: 'none',
                     category: 'Models',
                     disabled: true,
@@ -169,26 +165,18 @@ export default Plugin.define({
         } else if (choice === 'save') {
           const { error } = (await pnyx.saveMap({ map: draft }, options)) as Saved
           if (error) await say(error)
-        } else if ((FAMILIES as readonly string[]).includes(choice)) {
-          const family = choice as Family
-          const picked = await context.ui.dialog.select<string | null>({
-            title: `PNYX model for ${LABELS[family]}`,
-            current: draft[family]?.supplier_string ?? null,
-            options: rowOptions(family, draft, snapshot.candidates),
-          })
-          if (picked !== undefined) {
-            const candidate = snapshot.candidates.find(one => one.supplier_string === picked)
-            draft = {
-              ...draft,
-              [family]: candidate
-                ? ({
-                    model_name: candidate.model_name,
-                    supplier_string: candidate.supplier_string,
-                    max_model_len: candidate.max_model_len,
-                  } satisfies MappedModel)
-                : picked === null
-                  ? null
-                  : draft[family],
+        } else if (choice.startsWith('model:')) {
+          const local = snapshot.locals.find(one => `model:${one.key}` === choice)
+          if (local) {
+            const { model } = how(local)
+            const picked = await context.ui.dialog.select<string | null>({
+              title: `PNYX model for ${local.label} (${local.providerID})`,
+              current: model?.supplier_string ?? null,
+              options: rowOptions(model, snapshot.candidates, local.source === 'suggested' ? local.pnyx : null),
+            })
+            if (picked !== undefined) {
+              const candidate = snapshot.candidates.find(one => one.supplier_string === picked)
+              draft = { ...draft, [local.key]: candidate ? toMapped(candidate) : picked === null ? null : model }
             }
           }
         }
@@ -203,9 +191,9 @@ export default Plugin.define({
       if (snapshot.proposal) {
         offered = true
         const answer = await context.ui.dialog.select({
-          title: 'PNYX',
+          title: 'PNYX: which PNYX model stands for each of your models',
           options: [
-            { title: 'Use it', value: 'use', description: describeMap(snapshot.proposal).replaceAll('\n', ' · ') },
+            { title: 'Use it', value: 'use', description: proposalText(snapshot.locals) },
             { title: 'Edit', value: 'edit' },
             { title: 'Not now', value: 'later' },
           ],

@@ -1,19 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 
 import type { Connection } from '../src/http'
-import { proposeMap } from '../src/map'
-import {
-  askRemote,
-  formatPathOf,
-  forOpenCode,
-  localRows,
-  normalized,
-  priceSegments,
-  rowOfTag,
-  suppliersOf,
-} from '../src/remote'
-import type { Fetch, LocalModel, Row } from '../src/remote'
-import { MODELS, SCORES } from './fixtures'
+import { localRows } from '../src/map'
+import type { LocalModel, Row } from '../src/map'
+import { askRemote, formatPathOf, forOpenCode } from '../src/remote'
+import type { Fetch } from '../src/remote'
+import { MODELS } from './fixtures'
 import { recommends, remoteAnswer } from './gateway-stub'
 
 const CONNECTION: Connection = {
@@ -27,79 +19,6 @@ const local = (providerID: string, id: string, prices: LocalModel['prices'] = {}
   id,
   name: id,
   prices,
-})
-
-describe('the local models a request declares', () => {
-  test('names compare without provider, case, punctuation, date or latest', () => {
-    expect(normalized('anthropic/claude-haiku-4.5')).toBe('claude-haiku-4-5')
-    expect(normalized('Claude_Haiku_4.5-20251001')).toBe('claude-haiku-4-5')
-    expect(normalized('qwen3.8-flash:latest')).toBe('qwen3-8-flash')
-  })
-
-  test('a local model takes the PNYX model of the same name, with OpenCode prices', () => {
-    const rows = localRows([local('ollama', 'qwen3.8-flash', { input: 0, output: 0, cache: 0 })], MODELS, {}, null)
-    expect(rows).toEqual([
-      {
-        providerID: 'ollama',
-        id: 'qwen3.8-flash',
-        label: 'qwen3.8-flash',
-        pnyx: { model_name: 'qwen/qwen3.8-flash', supplier_string: 'external_qwen3.8-flash', max_model_len: 1000000 },
-        prices: { input: 0, output: 0, cache: 0 },
-      },
-    ])
-  })
-
-  test('a Claude model of the anthropic provider takes the row the saved map gives its family', () => {
-    const map = proposeMap(MODELS, SCORES)!
-    const [row] = localRows([local('anthropic', 'claude-opus-5-5')], MODELS, {}, map)
-    expect(row!.pnyx).toEqual(map.opus!)
-  })
-
-  test('the models option names the PNYX model and sets prices, each one on its own', () => {
-    const [row] = localRows(
-      [local('lab', 'my-finetune', { input: 1, output: 2, cache: 0.1 })],
-      MODELS,
-      { 'lab/my-finetune': { model: 'deepseek/deepseek-v4.1-flash', output: 0 } },
-      null,
-    )
-    expect(row!.pnyx.supplier_string).toBe('external_deepseek-v4.1-flash')
-    expect(row!.prices).toEqual({ input: 1, output: 0, cache: 0.1 })
-  })
-
-  test('a name PNYX does not list, or a model with no match, declares nothing', () => {
-    expect(localRows([local('lab', 'qwen3.8-flash')], MODELS, { 'lab/qwen3.8-flash': 'not-a-model' }, null)).toEqual([])
-    expect(localRows([local('lab', 'my-finetune')], MODELS, {}, null)).toEqual([])
-  })
-
-  test("PNYX's router and Pocket nodes never stand for a local model", () => {
-    expect(localRows([local('lab', 'pokt1node'), local('lab', 'pnyx_router')], MODELS, {}, null)).toEqual([])
-  })
-})
-
-describe('the Pnyx-Local-Suppliers header', () => {
-  test('prices go in their order and stop at the first one left out; 0 is free', () => {
-    expect(priceSegments({ input: 3, output: 15, cache: 0.3 })).toBe(';3;15;0.3')
-    expect(priceSegments({ input: 0, output: 0 })).toBe(';0;0')
-    expect(priceSegments({ output: 15 })).toBe('')
-    expect(priceSegments({})).toBe('')
-  })
-
-  test('each PNYX name once, with its length and prices', () => {
-    const rows = localRows(
-      [local('ollama', 'qwen3.8-flash', { input: 0, output: 0, cache: 0 }), local('lab', 'qwen3.8-flash')],
-      MODELS,
-      {},
-      null,
-    )
-    expect(suppliersOf(rows)).toBe('qwen3.8-flash;1000000;0;0;0')
-  })
-
-  test("a tag names a model of the request's own provider first", () => {
-    const rows = localRows([local('lab', 'qwen3.8-flash'), local('ollama', 'qwen3.8-flash')], MODELS, {}, null)
-    expect(rowOfTag(rows, 'qwen3.8-flash', 'ollama')!.providerID).toBe('ollama')
-    expect(rowOfTag(rows, 'qwen3.8-flash', 'anthropic')!.providerID).toBe('lab')
-    expect(rowOfTag(rows, 'grok-4.5', 'lab')).toBeNull()
-  })
 })
 
 describe('the PNYX path for a request', () => {

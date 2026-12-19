@@ -1,12 +1,12 @@
-import type { Behavior, Change, Check, Family, ModelMap, Outcome, Relays, SessionState, Shared } from './types'
+import type { Behavior, Change, Check, MappedModel, ModelMap, Outcome, Relays, SessionState, Shared } from './types'
 import type { Connection, Http } from './http'
-import { checkHealth, fetchBalance, fetchModels, fetchScores } from './insights'
-import { candidatesOf, changeKey, EMPTY_MAP, FAMILIES, findChanges, proposeMap } from './map'
-import { nameOf, relay, reportUsage } from './trace'
-import type { Declared, Relayed, Stored, Tokens } from './trace'
-import { claudeModelIn, costOf, formatCost, ROW_MODELS } from './prices'
-import { askRemote, bodyOf, formatPathOf, forOpenCode, localRows, rowOfTag } from './remote'
-import type { Fetch, LocalModel, ModelOption, Row } from './remote'
+import { checkHealth, fetchBalance, fetchModels } from './insights'
+import { byChoice, candidatesOf, changeKey, findChanges, keyOf, localRows, proposeMap, rowOfTag } from './map'
+import type { LocalModel, ModelOption, Row, Source } from './map'
+import { relay, reportUsage } from './trace'
+import type { Relayed, Stored, Tokens } from './trace'
+import { askRemote, bodyOf, formatPathOf, forOpenCode } from './remote'
+import type { Fetch } from './remote'
 
 export const HEALTH_EVERY_MS = 60_000
 /** How often the server checks whether a 429 pause is over. */
@@ -27,7 +27,6 @@ export const SET_TOKEN = 'set PNYX_TOKEN and restart OpenCode'
 const NO_TRACES = 'No traces will be recorded'
 /** PNYX's portal, where a user signs in to see the token and the balance */
 export const PORTAL = 'https://app.pnyxai.com'
-export const LABELS: Record<Family, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
 const BEHAVIORS: Record<Behavior, string> = {
   observe: 'PNYX now only shows its recommendation: the model never changes.',
   ask: 'PNYX now asks before switching to the recommended model.',
@@ -60,8 +59,6 @@ export type Host = {
   conversation: (sessionID: string) => Promise<readonly Stored[]>
   /** The session's parent, if it is a subagent's, and whether it has a model of its own. */
   session: (sessionID: string) => Promise<{ parentID: string | null; hasModel: boolean }>
-  /** The ids of the models a provider offers. */
-  models: (providerID: string) => Promise<readonly string[]>
   /** This location's project directory, which `/pnyx off project` keeps off. */
   project: string
   /** Tells every TUI something changed (`changed`), to ask a question (`ask`), or to pop a notice (`notice`). */
@@ -69,9 +66,10 @@ export type Host = {
   log: (message: string) => void
   /** The plugin's version and OpenCode's, for the `User-Agent`. */
   versions: { plugin: string; opencode: string }
-  /** Remote mode: a fetch whose answer can stream, and every model OpenCode offers. */
+  /** Every model OpenCode offers, with its prices. */
+  locals: () => Promise<readonly LocalModel[]>
+  /** Remote mode: a fetch whose answer can stream. */
   fetch?: Fetch
-  locals?: () => Promise<readonly LocalModel[]>
 }
 
 /** One model request as OpenCode is about to send it, from the `http.request` hook. */
@@ -92,7 +90,7 @@ type Answered = { answer: Relayed; seconds: string }
 type Pending = { relayed: Promise<Answered>; startedAt: number }
 type Step = Pending & {
   sessionID: string
-  model: string
+  model: ModelRef
   started: number
   firstToken: number | null
   /** Remote mode: the relay comes from the request's `http.request`, which may run after the step starts. */
@@ -114,7 +112,9 @@ export type Snapshot = {
   /** The map PNYX proposes, while the first start waits for the user's answer. */
   proposal: ModelMap | null
   saved: ModelMap | null
-  /** Every model a row can map to, by name, while PNYX lists them. */
+  /** Each model OpenCode offers and the PNYX model it stands for now, or would by a guess to confirm. */
+  locals: { key: string; providerID: string; label: string; pnyx: MappedModel | null; source: Source | null }[]
+  /** Every PNYX model a local model can map to, by name, while PNYX lists them. */
   candidates: { supplier_string: string; model_name: string; live: boolean; max_model_len: number }[]
   checkText: string
   isOff: boolean
@@ -133,6 +133,12 @@ export type Line = {
   portal?: true
 }
 
+/** A stored map, keyed `provider/model`; the four Claude rows of earlier versions (`haiku`, …) are no map. */
+const mapOf = (stored: unknown): ModelMap | null =>
+  stored && typeof stored === 'object' && Object.keys(stored).every(key => key.includes('/'))
+    ? (stored as ModelMap)
+    : null
+
 const capitalized = (word: string) => word.charAt(0).toUpperCase() + word.slice(1)
 
 export const isBehavior = (word: string | undefined): word is Behavior => !!word && Object.hasOwn(BEHAVIORS, word)
@@ -148,11 +154,6 @@ export function urlProblemOf(typed: string): string | null {
   }
   return null
 }
-
-/** The row a model id belongs to, as `eu.anthropic.claude-opus-5-5` or `opus`. */
-export const familyOfModel = (model: string) => FAMILIES.find(family => model.includes(family))
-
-const labelOf = (family: Family | undefined, otherwise: string) => (family ? LABELS[family] : otherwise)
 
 export function describeCheck(check: Check): string {
   switch (check.kind) {
@@ -175,15 +176,7 @@ export function describeCheck(check: Check): string {
   }
 }
 
-export function describeMap(map: ModelMap): string {
-  return FAMILIES.map(family => `${LABELS[family]} → ${map[family]?.model_name ?? 'no trace'}`).join('\n')
-}
-
-function describeChange({ model_name, kind }: Change): string {
-  return kind === 'gone'
-    ? `${model_name} is gone from PNYX`
-    : `${model_name} stands for two Claude models, and PNYX can only answer with one`
-}
+const describeChange = ({ model_name }: Change) => `${model_name} is gone from PNYX`
 
 /** A wait ahead, as the band says it: seconds, minutes or hours. */
 export function inTime(ms: number): string {
@@ -242,34 +235,25 @@ export function routingLine(
   }
 }
 
-/** What the session's main requests cost and where they ran, as `$0.12 · Haiku 7 · Opus 3`; none before the first. */
-export function spentOf({ cost, requests }: SessionState['spend']): string | null {
-  const ran = FAMILIES.filter(family => requests[family])
-  if (ran.length === 0 && !requests.remote) return null
-  return [
-    formatCost(cost),
-    ...ran.map(family => `${LABELS[family]} ${requests[family]}`),
-    ...(requests.remote ? [`Remote ${requests.remote}`] : []),
-  ].join(' · ')
+/** A cost in USD to the cent, as `$0.44`; below half a cent, `<$0.01`. */
+export function formatCost(usd: number): string {
+  return usd < 0.005 ? '<$0.01' : `$${usd.toFixed(2)}`
 }
 
-/**
- * The model of `provider` that runs `family`, so a request can move inside its provider:
- * the id in use with its Claude part swapped, else the row's own id, else the first id
- * that holds it; null when the provider has none.
- */
-export function modelFor(family: Family, inUse: string, provider: readonly string[]): string | null {
-  const target = ROW_MODELS[family]
-  const current = claudeModelIn(inUse)
-  const swapped = current ? inUse.replace(current, target) : null
-  if (swapped && provider.includes(swapped)) return swapped
-  if (provider.includes(target)) return target
-  return [...provider].sort().find(id => claudeModelIn(id) === target) ?? null
+/** What the session's main requests cost and where they ran, as `$0.12 · Gemini 3 Flash ×7 · Remote ×3`; none before the first. */
+export function spentOf({ cost, requests, remote }: SessionState['spend']): string | null {
+  const ran = Object.entries(requests)
+  if (ran.length === 0 && !remote) return null
+  return [
+    formatCost(cost),
+    ...ran.map(([label, count]) => `${label} ×${count}`),
+    ...(remote ? [`Remote ×${remote}`] : []),
+  ].join(' · ')
 }
 
 const newSession = (): SessionState => ({
   off: null,
-  spend: { cost: 0, requests: {} },
+  spend: { cost: 0, requests: {}, remote: 0 },
   stopped: null,
   isStopFinal: false,
   relays: { recommended: 0, late: 0, failed: 0, remote: 0, lastError: null },
@@ -312,7 +296,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     behavior: DEFAULT_BEHAVIOR,
     url: defaultUrl,
     proposal: null,
-    remote: configured.remote === true && host.fetch !== undefined && host.locals !== undefined,
+    remote: configured.remote === true && host.fetch !== undefined,
   }
   const sessions = new Map<string, SessionState>()
   const parents = new Map<string, string | null>()
@@ -324,6 +308,31 @@ export function createCore(host: Host, token: string, configured: Configured = {
   let asked = 0
   let stopTimers: (() => void)[] = []
   let modelsTriedAt = -Infinity
+  /** What OpenCode offered when last asked, for the setup dialogs, which cannot wait for it. */
+  let locals: readonly LocalModel[] = []
+  const options = configured.models ?? {}
+
+  /** The first start offers a map until the user saves one or leaves it for now. */
+  let offering = false
+
+  /** OpenCode's models; when it fails to list them, the last list read. */
+  async function readLocals(): Promise<readonly LocalModel[]> {
+    try {
+      locals = await host.locals()
+    } catch (error) {
+      host.log(`OpenCode's model list failed, the last one stays: ${(error as Error).message}`)
+    }
+    return locals
+  }
+
+  /**
+   * Reads OpenCode's models again for the dialogs, and the map on offer with them: OpenCode
+   * may list a provider's models only some time after the plugin loads.
+   */
+  async function refreshLocals(): Promise<void> {
+    await readLocals()
+    if (offering) shared.proposal = proposeMap(locals, shared.models, options)
+  }
 
   const sessionOf = (sessionID: string) => {
     let state = sessions.get(sessionID)
@@ -344,7 +353,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
   }
 
   async function checkSetup(): Promise<void> {
-    const saved = ((await host.storage.get('map')) as ModelMap | undefined) ?? null
+    const saved = mapOf(await host.storage.get('map'))
     const stored = (await host.storage.get('behavior')) as string | undefined
     shared.behavior = isBehavior(stored) ? stored : DEFAULT_BEHAVIOR
     shared.url = connection.url = (((await host.storage.get('url')) as string | undefined) ?? defaultUrl).replace(
@@ -354,6 +363,8 @@ export function createCore(host: Host, token: string, configured: Configured = {
     shared.saved = saved
     shared.changes = []
     shared.proposal = null
+    offering = false
+    await readLocals()
 
     if (!connection.token) {
       shared.check = { kind: 'no-token' }
@@ -368,7 +379,10 @@ export function createCore(host: Host, token: string, configured: Configured = {
     if (check.kind === 'rate-limited') limit(check.ms)
     if (check.kind === 'ok') {
       if (saved) await noticeChanges(findChanges(saved, models))
-      else shared.proposal = proposeMap(models, await fetchScores(host.http, connection))
+      else {
+        offering = true
+        shared.proposal = proposeMap(locals, models, options)
+      }
     }
     changed()
   }
@@ -382,17 +396,16 @@ export function createCore(host: Host, token: string, configured: Configured = {
   }
 
   async function saveMap(map: ModelMap): Promise<string | null> {
-    if (findChanges(map, shared.models).some(one => one.kind === 'repeated'))
-      return 'A PNYX model can stand for one Claude model only.'
     await host.storage.set('map', map)
     shared.saved = map
     shared.proposal = null
+    offering = false
     await keepChanges()
     return null
   }
 
   async function keepChanges(): Promise<void> {
-    await host.storage.set('kept', findChanges(shared.saved ?? EMPTY_MAP, shared.models).map(changeKey))
+    await host.storage.set('kept', findChanges(shared.saved ?? {}, shared.models).map(changeKey))
     shared.changes = []
     changed()
   }
@@ -410,7 +423,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     await host.storage.remove('url')
     await host.storage.remove('behavior')
     for (const state of sessions.values()) state.decided = null
-    const hadMap = (await host.storage.get('map')) !== undefined
+    const hadMap = mapOf(await host.storage.get('map')) !== null
     await checkSetup()
 
     const said = `PNYX defaults: URL ${defaultUrl}, mode ${capitalized(DEFAULT_BEHAVIOR)}`
@@ -418,7 +431,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     if (shared.check.kind !== 'ok')
       return `${said}. The models stay as they are: PNYX is ${describeCheck(shared.check)}.`
     if (!hadMap) return `${said}. PNYX proposes a model map: answer it with /pnyx setup.`
-    const proposal = proposeMap(shared.models, await fetchScores(host.http, connection))
+    const proposal = proposeMap(await readLocals(), shared.models, options)
     if (!proposal) return `${said}. The models stay as they are: PNYX has none to propose.`
     await saveMap(proposal)
     return `${said}, the models PNYX proposes. The API key is unchanged.`
@@ -463,20 +476,31 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
   const folderOf = (project: string) => project.split(/[\\/]/).filter(Boolean).at(-1) ?? project
 
-  /** The models a request declares, or null when this session sends nothing. */
-  function declaredOf({ off, stopped }: SessionState): Declared[] | null {
+  /**
+   * Each model OpenCode offers with its PNYX model, ordered as a request on `model` would choose
+   * among them, so that PNYX gets the prices of the model a switch would run.
+   */
+  async function rowsFor(model: ModelRef): Promise<Row[]> {
+    return localRows(await readLocals(), shared.models, options, shared.saved).sort(byChoice(model))
+  }
+
+  /**
+   * The models a request declares, or null when this session sends nothing; none before the
+   * first map is saved. Only its own provider's: OpenCode refuses a move to another provider's
+   * model ("Model unavailable", run), so PNYX could only recommend what nobody follows.
+   */
+  async function declaredOf({ off, stopped }: SessionState, model: ModelRef): Promise<Row[] | null> {
     const { check, saved, models, limitedUntil } = shared
     if (off || stopped || limitedUntil !== null || !saved || (check.kind !== 'ok' && check.kind !== 'unreachable')) {
       return null
     }
-    const declared = FAMILIES.flatMap(family => {
-      const model = saved[family]
-      return model ? [{ family, model }] : []
-    }).filter(({ model }) => check.kind !== 'ok' || models.some(one => one.supplier_string === model.supplier_string))
+    const declared = (await rowsFor(model)).filter(
+      row =>
+        row.providerID === model.providerID &&
+        (check.kind !== 'ok' || models.some(one => one.supplier_string === row.pnyx.supplier_string)),
+    )
     return declared.length > 0 ? declared : null
   }
-
-  const familyOfTag = (tag: string) => FAMILIES.find(one => shared.saved?.[one] && nameOf(shared.saved[one]!) === tag)
 
   async function count(state: SessionState, what: keyof Omit<Relays, 'lastError'> | null, error?: string) {
     state.relays = {
@@ -504,11 +528,12 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
     switch (relayed.kind) {
       case 'recommended': {
-        const family = relayed.tag ? familyOfTag(relayed.tag) : undefined
-        const pick = family ? LABELS[family] : relayed.tag
         if (relayed.balance !== null) shared.balance = relayed.balance
         if (isLate)
-          return decided(sessionID, { text: `Recommended ${pick ?? 'nothing'} too late · request unchanged`, seconds })
+          return decided(sessionID, {
+            text: `Recommended ${relayed.tag ?? 'nothing'} too late · request unchanged`,
+            seconds,
+          })
         return count(state, 'recommended')
       }
       case 'too-large':
@@ -561,41 +586,48 @@ export function createCore(host: Host, token: string, configured: Configured = {
   }
 
   /**
+   * What a recommendation means for a request on `model`: the local model to move to, or the
+   * words for the band when there is none. OpenCode moves a request only inside its own
+   * provider, so a model of another one is only shown.
+   */
+  function pickOf(
+    rows: readonly Row[],
+    model: ModelRef,
+    tag: string | null,
+  ): { row: Row; pick: string; from: string } | { text: string } {
+    const row = tag ? rowOfTag(rows, tag, model) : null
+    if (!row) {
+      const text = tag ? `Recommends ${tag}, which none of your models stands for` : 'Gave no recommendation'
+      return { text: `${text} · request unchanged` }
+    }
+    const pick = row.label
+    const from = locals.find(one => one.providerID === model.providerID && one.id === model.id)?.name ?? model.id
+    if (row.providerID === model.providerID && row.id === model.id) return { text: `Confirms ${pick}` }
+    if (row.providerID !== model.providerID)
+      return { text: `Recommends ${pick} (${row.providerID}) · kept ${from}, another provider` }
+    if (shared.behavior === 'observe') return { text: `Recommends ${pick}` }
+    return { row, pick, from }
+  }
+
+  /**
    * The model this prompt goes on with, by the user's behavior; null keeps the one in use.
    * Decided once per prompt: the first answer holds for its other requests, since every
    * change of model pays a cache write. A late answer decides nothing.
    */
-  async function chooseModel(sessionID: string, model: ModelRef, first: Answered | null): Promise<string | null> {
+  async function chooseModel(
+    sessionID: string,
+    model: ModelRef,
+    rows: readonly Row[],
+    first: Answered | null,
+  ): Promise<string | null> {
     if (first?.answer.kind !== 'recommended') return null
     const { answer, seconds } = first
-    const target = answer.tag ? familyOfTag(answer.tag) : undefined
-
-    if (!answer.tag || !target) {
-      const text = answer.tag ? `Recommends ${answer.tag}, which is not in your map` : 'Gave no recommendation'
-      decided(sessionID, { text: `${text} · request unchanged`, seconds })
+    const picked = pickOf(rows, model, answer.tag)
+    if ('text' in picked) {
+      decided(sessionID, { text: picked.text, seconds })
       return null
     }
-
-    const inUse = familyOfModel(model.id)
-    const pick = LABELS[target]
-    const from = labelOf(inUse, model.id)
-
-    if (target === inUse) {
-      decided(sessionID, { text: `Confirms ${pick}`, seconds })
-      return null
-    }
-    if (shared.behavior === 'observe') {
-      decided(sessionID, { text: `Recommends ${pick}`, seconds })
-      return null
-    }
-    const id = modelFor(target, model.id, await host.models(model.providerID))
-    if (!id) {
-      decided(sessionID, {
-        text: `Recommends ${pick}, which ${model.providerID} does not offer · kept ${from}`,
-        seconds,
-      })
-      return null
-    }
+    const { row, pick, from } = picked
     const answered = shared.behavior === 'switch' ? 'yes' : await askSwitch(sessionID, pick, from)
     if (answered === 'yes') {
       decided(
@@ -603,7 +635,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
         { text: `Switched ${from} → ${pick}`, seconds },
         shared.behavior === 'switch' ? '⇄' : undefined,
       )
-      return id
+      return row.id
     }
     const why = { no: '', unanswered: ', ignored', nobody: ', nobody to ask' }[answered]
     decided(sessionID, { text: `Recommends ${pick} · kept ${from}${why}`, seconds })
@@ -642,7 +674,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
       return apply(state.decided?.model ?? null)
     }
 
-    const declared = declaredOf(state)
+    const declared = await declaredOf(state, model)
     // A prompt PNYX can no longer answer keeps the model its first answer chose.
     if (!declared) {
       if (isPromptStart) state.decided = { prompt: state.prompt, model: null }
@@ -677,7 +709,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
       decided(sessionID, { text: `No answer within ${WAIT_MS / 1000} s · request unchanged`, seconds: null })
       await count(state, 'late')
     }
-    const id = await chooseModel(sessionID, model, first)
+    const id = await chooseModel(sessionID, model, declared, first)
     state.decided = { prompt: state.prompt, model: id }
     return apply(id)
   }
@@ -689,7 +721,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
   }
 
   /** `session.step.started`: the request the last relay of its session was made for. */
-  function stepStarted(sessionID: string, messageID: string, model: string, started: number): void {
+  function stepStarted(sessionID: string, messageID: string, model: ModelRef, started: number): void {
     const relayed = pending.get(sessionID)
     pending.delete(sessionID)
     if (relayed) steps.set(messageID, { ...relayed, sessionID, model, started, firstToken: null })
@@ -703,7 +735,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
         firstToken: null,
         ...(shared.remote && { awaiting: true as const }),
       })
-    sessionOf(sessionID).model = model
+    sessionOf(sessionID).model = model.id
   }
 
   function firstToken(messageID: string, at: number): void {
@@ -711,8 +743,14 @@ export function createCore(host: Host, token: string, configured: Configured = {
     if (step) step.firstToken ??= at
   }
 
-  /** `session.step.ended` or `session.step.failed`: the spend, and the trace's usage. */
-  async function stepEnded(messageID: string, tokens: Tokens | null, at: number, isDone: boolean): Promise<void> {
+  /** `session.step.ended` or `session.step.failed`: the spend, at OpenCode's `cost`, and the trace's usage. */
+  async function stepEnded(
+    messageID: string,
+    tokens: Tokens | null,
+    at: number,
+    isDone: boolean,
+    cost: number | null = null,
+  ): Promise<void> {
     const step = steps.get(messageID)
     if (!step) return
     steps.delete(messageID)
@@ -720,7 +758,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     const { answer } = await step.relayed
     // A remote answer was counted at its exact cost when it came, and PNYX keeps its own usage.
     if (answer.kind === 'remote') return changed(step.sessionID)
-    if (isDone && tokens && (await parentOf(step.sessionID)) === null) addSpend(state, step.model, tokens)
+    if (isDone && cost !== null && (await parentOf(step.sessionID)) === null) await addSpend(state, step.model, cost)
 
     if (answer.kind !== 'recommended') return
     const error = await reportUsage(host.http, connection, answer.traceId, {
@@ -733,22 +771,14 @@ export function createCore(host: Host, token: string, configured: Configured = {
     changed(step.sessionID)
   }
 
-  /**
-   * Adds one main request to the session's spend, priced at the model that answered it; a
-   * model the mod has no price for is priced as the newest of its row, and one of no row is left out.
-   */
-  function addSpend(state: SessionState, model: string, tokens: Tokens): void {
-    const ran = familyOfModel(model)
-    if (!ran) return
-    const cost = costOf(claudeModelIn(model) ?? ROW_MODELS[ran], {
-      input_tokens: tokens.input,
-      output_tokens: tokens.output,
-      cache_read_input_tokens: tokens.cache.read,
-      cache_creation_input_tokens: tokens.cache.write,
-    })
+  /** Adds one main request to the session's spend, at what OpenCode says it cost, under its model's name. */
+  async function addSpend(state: SessionState, model: ModelRef, cost: number): Promise<void> {
+    const local = (await readLocals()).find(one => one.providerID === model.providerID && one.id === model.id)
+    const label = local?.name ?? model.id
     state.spend = {
+      ...state.spend,
       cost: state.spend.cost + cost,
-      requests: { ...state.spend.requests, [ran]: (state.spend.requests[ran] ?? 0) + 1 },
+      requests: { ...state.spend.requests, [label]: (state.spend.requests[label] ?? 0) + 1 },
     }
     changed()
   }
@@ -771,26 +801,13 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
   /**
    * Remote mode: what a local pick does. The request it came with is already built for the
-   * model in use, so a switch holds from the prompt's next request; a model of another provider
-   * is only shown, since OpenCode moves a request only inside its own provider.
+   * model in use, so a switch holds from the prompt's next request.
    */
   function chooseLocal(sessionID: string, model: ModelRef, rows: readonly Row[], tag: string | null, seconds: string) {
     const state = sessionOf(sessionID)
-    const row = tag ? rowOfTag(rows, tag, model.providerID) : null
-    if (!row) {
-      const text = tag ? `Recommends ${tag}, which no local model stands for` : 'Gave no recommendation'
-      return decided(sessionID, { text: `${text} · request unchanged`, seconds })
-    }
-    const pick = row.label
-    const from = rows.find(one => one.providerID === model.providerID && one.id === model.id)?.label ?? model.id
-    if (row.providerID === model.providerID && row.id === model.id)
-      return decided(sessionID, { text: `Confirms ${pick}`, seconds })
-    if (row.providerID !== model.providerID)
-      return decided(sessionID, {
-        text: `Recommends ${pick} (${row.providerID}) · kept ${from}, another provider`,
-        seconds,
-      })
-    if (shared.behavior === 'observe') return decided(sessionID, { text: `Recommends ${pick}`, seconds })
+    const picked = pickOf(rows, model, tag)
+    if ('text' in picked) return decided(sessionID, { text: picked.text, seconds })
+    const { row, pick, from } = picked
 
     const prompt = state.prompt
     const switched = (notify?: '⇄') => {
@@ -829,7 +846,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     const json = bodyOf(body)
     if (!json) return null
 
-    const rows = localRows(await host.locals!(), shared.models, configured.models ?? {}, shared.saved)
+    const rows = await rowsFor(model)
     const isSubagent = (await parentOf(sessionID)) !== null
     const startedAt = clock.now()
     const outcome = await askRemote(host.fetch!, connection, {
@@ -846,10 +863,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
       attach(sessionID, Promise.resolve({ answer, seconds }))
       await record(sessionID, answer, false, seconds)
       if (!isSubagent && cost !== null) {
-        state.spend = {
-          cost: state.spend.cost + cost,
-          requests: { ...state.spend.requests, remote: (state.spend.requests.remote ?? 0) + 1 },
-        }
+        state.spend = { ...state.spend, cost: state.spend.cost + cost, remote: state.spend.remote + 1 }
       }
       // Four decimals, as the balance: one remote answer often costs under a cent.
       const charged = cost === null ? '' : ` · $${cost.toFixed(4)}`
@@ -904,6 +918,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     const state = sessionID ? sessionOf(sessionID) : newSession()
     const now = clock.now()
     const line = routingLine(shared, state, now)
+    const rows = localRows(locals, shared.models, options, shared.saved ?? {}, true)
     const candidates = candidatesOf(shared.models)
       .sort((a, b) => a.model_name.localeCompare(b.model_name))
       .map(({ supplier_string, model_name, live, max_model_len }) => ({
@@ -934,6 +949,17 @@ export function createCore(host: Host, token: string, configured: Configured = {
       changes: shared.changes.map(describeChange),
       proposal: state.off ? null : shared.proposal,
       saved: shared.saved,
+      locals: locals.map(local => {
+        const row = rows.find(one => keyOf(one) === keyOf(local))
+        const isChosen = shared.saved !== null && Object.hasOwn(shared.saved, keyOf(local))
+        return {
+          key: keyOf(local),
+          providerID: local.providerID,
+          label: local.name,
+          pnyx: row?.pnyx ?? null,
+          source: row?.source ?? (isChosen ? 'chosen' : null),
+        }
+      }),
       candidates,
       checkText: describeCheck(shared.check),
       isOff: state.off !== null,
@@ -968,7 +994,9 @@ export function createCore(host: Host, token: string, configured: Configured = {
             ].join(' · '),
           ]
         : []),
-      ...(spent ? [`Spent: ${spent} (${shared.remote ? 'list prices, remote at its charge' : 'list prices'})`] : []),
+      ...(spent
+        ? [`Spent: ${spent} (${shared.remote ? "OpenCode's cost, remote at its charge" : "OpenCode's cost"})`]
+        : []),
       ...(state.relays.lastError ? [`Last error: ${state.relays.lastError}`] : []),
       '/pnyx setup · /pnyx models · /pnyx balance',
     ].join('\n')
@@ -990,9 +1018,16 @@ export function createCore(host: Host, token: string, configured: Configured = {
     }
   }
 
-  function describeModels(): string {
+  async function describeModels(): Promise<string> {
     if (!shared.saved) return 'No PNYX models chosen yet. Choose them with /pnyx setup'
-    return `PNYX models, for each Claude model:\n${describeMap(shared.saved)}\nChange them with /pnyx setup`
+    const rows = localRows(await readLocals(), shared.models, options, shared.saved)
+    const how: Record<Source, string> = { option: ' (option)', chosen: '', name: ' (same name)', suggested: '' }
+    const lines = rows.map(row => `${row.label} (${row.providerID}) → ${row.pnyx.model_name}${how[row.source]}`)
+    return [
+      `PNYX models, for each of your models:`,
+      ...(lines.length > 0 ? lines : ['none']),
+      'Change them with /pnyx setup',
+    ].join('\n')
   }
 
   /** `/pnyx …` as typed; the TUI opens its own dialogs for `setup` and a bare `mode`. */
@@ -1083,7 +1118,9 @@ export function createCore(host: Host, token: string, configured: Configured = {
     saveMap,
     setBehavior,
     keepChanges,
+    refreshLocals,
     notNow: () => {
+      offering = false
       shared.proposal = null
       changed()
     },

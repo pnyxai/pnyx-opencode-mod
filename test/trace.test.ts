@@ -1,17 +1,40 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 
 import { fetchHttp } from '../src/http'
-import { proposeMap } from '../src/map'
-import { buildPayload, contextTokensOf, relay, reportUsage } from '../src/trace'
-import type { Declared, Relayed, Stored } from '../src/trace'
-import { FAMILIES } from '../src/map'
-import { MODELS, SCORES } from './fixtures'
+import { localRows } from '../src/map'
+import { buildPayload, relay, reportUsage } from '../src/trace'
+import type { Relayed, Stored } from '../src/trace'
+import { MODELS } from './fixtures'
 import { recommends, startGateway } from './gateway-stub'
 import type { Gateway, Reply } from './gateway-stub'
 
 const TOKEN = 'fake-token-for-tests-123'
-const MAP = proposeMap(MODELS, SCORES)!
-const ROWS: Declared[] = FAMILIES.flatMap(family => (MAP[family] ? [{ family, model: MAP[family]! }] : []))
+/** Two Gemini models of OpenCode, and the same PNYX model again under another provider, at its own price. */
+const ROWS = localRows(
+  [
+    {
+      providerID: 'google',
+      id: 'gemini-3-flash-preview',
+      name: 'Gemini 3 Flash',
+      prices: { input: 0.5, output: 3, cache: 0.05 },
+    },
+    {
+      providerID: 'google',
+      id: 'gemini-3.1-pro-preview',
+      name: 'Gemini 3.1 Pro',
+      prices: { input: 2, output: 12, cache: 0.2 },
+    },
+    {
+      providerID: 'openrouter',
+      id: 'gemini-3-flash-preview',
+      name: 'Gemini 3 Flash',
+      prices: { input: 0.6, output: 3.5 },
+    },
+  ],
+  MODELS,
+  {},
+  null,
+)
 
 let gateway: Gateway
 beforeAll(() => (gateway = startGateway()))
@@ -128,17 +151,7 @@ test('secrets and the PNYX token are redacted everywhere, tool inputs included',
   expect(body).toContain('[redacted]')
 })
 
-test("the context length is the last answer's input, cache included", () => {
-  expect(contextTokensOf([{ type: 'user', text: 'hi' }])).toBe(0)
-  expect(
-    contextTokensOf([
-      { type: 'assistant', content: [], tokens: { input: 10, output: 5, cache: { read: 100_000, write: 1 } } },
-      { type: 'user', text: 'again' },
-    ]),
-  ).toBe(100_011)
-})
-
-test('a relay declares the rows, priced at their Claude model, and names the session', async () => {
+test('a relay declares each PNYX model once, at the prices OpenCode gives, allows only them, and names the session', async () => {
   gateway.routes.relay = recommends('grok-4.5', 'trace-9')
   const relayed = await relay(fetchHttp, connection(), ROWS, [{ type: 'user', text: 'hi' }], 'ses_1')
   expect(relayed).toEqual({ kind: 'recommended', traceId: 'trace-9', tag: 'grok-4.5', balance: '24.96' })
@@ -149,22 +162,11 @@ test('a relay declares the rows, priced at their Claude model, and names the ses
   expect(headers['pnyx-sidecar-request']).toBe('true')
   expect(headers['user-agent']).toBe('pnyx-opencode-mod/9.9.9 opencode/2.6.4')
   expect(headers['x-claude-code-session-id']).toBe('ses_1')
-  expect(headers['pnyx-supplier-allow']).toBe(
-    ROWS.map(row => row.model.supplier_string.replace('external_', '')).join(','),
-  )
-  expect(headers['pnyx-local-suppliers']!.split(',')[0]).toBe(
-    `${ROWS[0]!.model.supplier_string.replace('external_', '')};${ROWS[0]!.model.max_model_len};0.1;0.5;0.01`,
+  expect(headers['pnyx-supplier-allow']).toBe('gemini-3-flash-preview,gemini-3.1-pro-preview')
+  expect(headers['pnyx-local-suppliers']).toBe(
+    'gemini-3-flash-preview;1048576;0.5;3;0.05,gemini-3.1-pro-preview;1048576;2;12;0.2',
   )
   expect(lastBody().model).toBe('PNYX/router')
-})
-
-test('a long context prices Haiku at its higher range', async () => {
-  gateway.routes.relay = recommends('grok-4.5')
-  const long: Stored[] = [
-    { type: 'assistant', content: [], tokens: { input: 150_000, output: 1, cache: { read: 0, write: 0 } } },
-  ]
-  await relay(fetchHttp, connection(), ROWS, long, 'ses_1')
-  expect(gateway.received.at(-1)!.headers['pnyx-local-suppliers']!.split(',')[0]).toEndWith(';0.5;2.5;0.05')
 })
 
 const answers: [string, Reply, Relayed][] = [

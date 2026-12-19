@@ -6,7 +6,8 @@
 import { createCore, SEEN_MS } from '../src/core'
 import type { Clock, Emitted, Host } from '../src/core'
 import type { Http } from '../src/http'
-import type { Fetch, LocalModel, ModelOption } from '../src/remote'
+import type { LocalModel, ModelOption } from '../src/map'
+import type { Fetch } from '../src/remote'
 import type { Stored } from '../src/trace'
 import { DEFAULT_ROUTES } from './gateway-stub'
 import type { Received, Reply, Routes } from './gateway-stub'
@@ -64,15 +65,14 @@ export type World = {
   stored?: Record<string, unknown>
   token?: string
   sessions?: Record<string, Session>
-  /** The model ids each provider offers. */
-  providers?: Record<string, string[]>
   project?: string
   /** The `url` of the plugin options. */
   url?: string
-  /** Remote mode: the `remote` and `models` options, and the models OpenCode offers. */
+  /** The `remote` and `models` options, and the models OpenCode offers. */
   remote?: boolean
   models?: Record<string, ModelOption>
-  locals?: LocalModel[]
+  /** Null: OpenCode fails to list them. */
+  locals?: LocalModel[] | null
 }
 
 /** OpenCode's own Anthropic models, with its prices. */
@@ -81,8 +81,6 @@ export const LOCALS: LocalModel[] = [
   { providerID: 'anthropic', id: 'claude-opus-5-5', name: 'Opus 5.5', prices: { input: 5, output: 25, cache: 0.5 } },
   { providerID: 'ollama', id: 'qwen3.8-flash', name: 'Qwen 3.8 Flash', prices: {} },
 ]
-
-const ANTHROPIC = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-5']
 
 export function fakeOpenCode(world: World = {}) {
   const clock = new FakeClock()
@@ -95,7 +93,6 @@ export function fakeOpenCode(world: World = {}) {
 
   const routeOf = (path: string): keyof Routes | null => {
     if (path.startsWith('/insights/models')) return 'models'
-    if (path.startsWith('/insights/leaderboard')) return 'leaderboard'
     if (path === '/healthz') return 'healthz'
     if (/^\/relay\/text-generation\/v1\/(messages|chat\/completions|responses)$/.test(path)) return 'relay'
     if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'
@@ -151,7 +148,10 @@ export function fakeOpenCode(world: World = {}) {
   const host: Host = {
     http,
     fetch,
-    locals: async () => world.locals ?? LOCALS,
+    locals: async () => {
+      if (world.locals === null) throw new Error('provider catalog failed')
+      return world.locals ?? LOCALS
+    },
     clock,
     storage: {
       get: async key => structuredClone(stored[key]),
@@ -160,7 +160,6 @@ export function fakeOpenCode(world: World = {}) {
     },
     conversation: async id => sessions[id]?.messages ?? [{ type: 'user', text: 'What colour is a ripe banana?' }],
     session: async id => ({ parentID: sessions[id]?.parentID ?? null, hasModel: sessions[id]?.hasModel ?? false }),
-    models: async providerID => (world.providers ?? { anthropic: ANTHROPIC })[providerID] ?? [],
     project: world.project ?? '/home/me/my-app',
     emit: event => void emitted.push(event),
     log: message => void logs.push(message),
