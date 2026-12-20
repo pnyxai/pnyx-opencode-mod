@@ -130,6 +130,12 @@ of the same name, and a suggestion for the ones without. Nothing is sent to PNYX
 accept it. Edit it any time with `/pnyx setup`. More configurations are in
 [`examples/`](examples).
 
+PNYX recommends among the models your OpenCode providers already offer, with their own
+keys. Two things about those keys, seen with OpenCode 2.6.4: a key in the environment, such
+as `GEMINI_API_KEY`, wins over the `apiKey` in `opencode.json`; and OpenCode's background
+service reads both when it starts, so closing the TUI is not enough. After changing a
+provider's key, run `opencode service stop` from a shell that has the new value.
+
 ### Options
 
 | Option | Default | What it does |
