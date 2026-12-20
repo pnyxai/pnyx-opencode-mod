@@ -438,8 +438,10 @@ any answer or error before it is read.
 - Until 0.1.0 is final the examples install `#next`; the final release points them at
   `#stable`. Users install a branch: `opencode plugin add` takes "npm registry or Git package
   specifier" (**read**, its `--help`). Installing from a local `git+file://…#main` worked
-  and `opencode plugin check` named the commit (**tested**); `github:pnyxai/…#stable` was
-  not tried, since the repository is not public yet.
+  and `opencode plugin check` named the commit (**tested**). Once the repository was public,
+  `opencode plugin add github:pnyxai/pnyx-opencode-mod#next` installed v0.1.0-rc.1 with no
+  credentials, and `opencode plugin list` named it by commit, a few seconds after the
+  service started (**tested**).
 
 ## 7. Known limits
 
