@@ -248,6 +248,9 @@ in 9 h".
 - **Token refused or no balance:** the band says why in PNYX's words ("Token expired",
   "No balance (insufficient budget)") with a pointer to app.pnyxai.com. Requests go on
   unchanged, without waiting, and no trace is recorded for the rest of the session.
+- **No PNYX model for your provider:** when none of the models of the provider in use
+  stands for a PNYX model, the request goes on unchanged, with no trace, and the band says
+  "None of your opencode models stands for a PNYX model · see /pnyx setup".
 
 ### Commands
 

@@ -497,17 +497,18 @@ export function createCore(host: Host, token: string, configured: Configured = {
   /**
    * The models a request declares, or null when this session sends nothing; none before the
    * first map is saved. Only its own provider's: OpenCode refuses a move to another provider's
-   * model ("Model unavailable", run), so PNYX could only recommend what nobody follows.
+   * model ("Model unavailable", run), so PNYX could only recommend what nobody follows;
+   * `'no-provider'` when no model of that provider stands for a PNYX model.
    */
-  async function declaredOf({ off, stopped }: SessionState, model: ModelRef): Promise<Row[] | null> {
+  async function declaredOf({ off, stopped }: SessionState, model: ModelRef): Promise<Row[] | 'no-provider' | null> {
     const { check, saved, models, limitedUntil } = shared
     if (off || stopped || limitedUntil !== null || !saved || (check.kind !== 'ok' && check.kind !== 'unreachable')) {
       return null
     }
-    const declared = (await rowsFor(model)).filter(
-      row =>
-        row.providerID === model.providerID &&
-        (check.kind !== 'ok' || models.some(one => one.supplier_string === row.pnyx.supplier_string)),
+    const ofProvider = (await rowsFor(model)).filter(row => row.providerID === model.providerID)
+    if (ofProvider.length === 0) return 'no-provider'
+    const declared = ofProvider.filter(
+      row => check.kind !== 'ok' || models.some(one => one.supplier_string === row.pnyx.supplier_string),
     )
     return declared.length > 0 ? declared : null
   }
@@ -685,8 +686,12 @@ export function createCore(host: Host, token: string, configured: Configured = {
     }
 
     const declared = await declaredOf(state, model)
+    if (declared === 'no-provider' && isPromptStart) {
+      const text = `None of your ${model.providerID} models stands for a PNYX model · see /pnyx setup`
+      decided(sessionID, { text, seconds: null })
+    }
     // A prompt PNYX can no longer answer keeps the model its first answer chose.
-    if (!declared) {
+    if (!declared || declared === 'no-provider') {
       if (isPromptStart) state.decided = { prompt: state.prompt, model: null }
       return apply(state.decided?.model ?? null)
     }

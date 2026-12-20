@@ -410,6 +410,14 @@ describe('what each mode does with a recommendation', () => {
     expect(fake.relays()[1]!.headers['pnyx-supplier-allow']).toBe('gemini-3.1-pro-preview,gemini-3-flash-preview')
   })
 
+  test('a request whose provider has no PNYX model is not relayed, and the band says why', async () => {
+    const fake = await started(withMode('switch'))
+    const model = await resolveOn(fake, { providerID: 'opencode', model: 'deepseek-v4.1-flash-free' })
+    expect(model.id).toBe('deepseek-v4.1-flash-free')
+    expect(fake.relays()).toEqual([])
+    expect(fake.last()).toBe('None of your opencode models stands for a PNYX model · see /pnyx setup')
+  })
+
   test('a failing model list keeps the last one read, and the request goes on', async () => {
     const world: World = { ...withMode('switch') }
     const fake = await started(world)

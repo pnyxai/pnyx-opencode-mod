@@ -145,8 +145,9 @@ no change.
 
 Only local models with a PNYX model are declared, and only those of the request's provider:
 OpenCode moves a request only inside its provider (3.6), so PNYX would otherwise recommend
-models nobody can switch to. One gone from PNYX is left out while PNYX lists models. Requests are relayed while at least one is declared, whatever model the
-session uses.
+models nobody can switch to. One gone from PNYX is left out while PNYX lists models. Requests are relayed while at least one is declared. When no model of the
+request's provider stands for a PNYX model, nothing is relayed and the band says so: "None
+of your opencode models stands for a PNYX model · see /pnyx setup" (unit-tested).
 
 ### 3.3 Which sessions send
 
