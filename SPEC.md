@@ -435,7 +435,8 @@ any answer or error before it is read.
   OpenCode binary and stay local. A signed tag `vX.Y.Z[-rc.N]` that matches `package.json`
   runs `release.yml`: the checks, a GitHub release with the changelog's `## X.Y.Z` section,
   and the `next` branch (a final release also `stable`) moved to the tag.
-- Users install a branch: `opencode plugin add` takes "npm registry or Git package
+- Until 0.1.0 is final the examples install `#next`; the final release points them at
+  `#stable`. Users install a branch: `opencode plugin add` takes "npm registry or Git package
   specifier" (**read**, its `--help`). Installing from a local `git+file://…#main` worked
   and `opencode plugin check` named the commit (**tested**); `github:pnyxai/…#stable` was
   not tried, since the repository is not public yet.
