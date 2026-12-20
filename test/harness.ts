@@ -63,7 +63,8 @@ type Session = { parentID?: string; hasModel?: boolean; messages?: Stored[] }
 export type World = {
   routes?: Partial<Routes>
   stored?: Record<string, unknown>
-  token?: string
+  /** null: reading it throws. */
+  token?: string | null
   sessions?: Record<string, Session>
   project?: string
   /** The `url` of the plugin options. */
@@ -105,10 +106,12 @@ export function fakeOpenCode(world: World = {}) {
     received.push({ method, path: `${pathname}${search}`, headers: lower(headers), body: body ?? '' })
     const route = routeOf(pathname)
     if (!route) return { status: 404, headers: {}, text: '{}' }
-    const reply: Reply = routes[route]
+    const reply: Reply & { error?: Error } = routes[route]
     if (reply instanceof Error) throw reply
     if (reply.then) routes[route] = reply.then
     if (reply.delayMs) await clock.sleep(reply.delayMs)
+    // A failure that comes after the wait, as a connection dropped half way.
+    if (reply.error) throw reply.error
     return {
       status: reply.status,
       headers: lower(reply.headers ?? {}),
@@ -128,7 +131,7 @@ export function fakeOpenCode(world: World = {}) {
     })
     const route = routeOf(pathname)
     if (!route) return new Response('{}', { status: 404 })
-    const reply: Reply = routes[route]
+    const reply: Reply & { error?: Error } = routes[route]
     if (reply instanceof Error) throw reply
     if (reply.then) routes[route] = reply.then
     if (reply.delayMs) {
@@ -138,6 +141,7 @@ export function fakeOpenCode(world: World = {}) {
         init.signal?.addEventListener('abort', () => reject(new Error('The operation was aborted.')))
       })
     }
+    if (reply.error) throw reply.error
     const body = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body ?? {})
     return new Response(body, {
       status: reply.status,
@@ -148,6 +152,10 @@ export function fakeOpenCode(world: World = {}) {
   const host: Host = {
     http,
     fetch,
+    token: async () => {
+      if (world.token === null) throw new Error('credential store failed')
+      return world.token ?? TOKEN
+    },
     locals: async () => {
       if (world.locals === null) throw new Error('provider catalog failed')
       return world.locals ?? LOCALS
@@ -166,9 +174,10 @@ export function fakeOpenCode(world: World = {}) {
     versions: { plugin: '9.9.9', opencode: '2.6.4' },
   }
 
-  const core = createCore(host, world.token ?? TOKEN, { url: world.url, remote: world.remote, models: world.models })
+  const core = createCore(host, { url: world.url, remote: world.remote, models: world.models })
   return {
     core,
+    host,
     clock,
     routes,
     received,

@@ -112,7 +112,7 @@ export default Plugin.define({
               title: `API key: ${snapshot.keyState}`,
               value: 'key',
               category: 'Connection',
-              description: snapshot.keyState === 'Set' ? undefined : 'set PNYX_TOKEN and restart OpenCode',
+              description: snapshot.keyState === 'Set' ? undefined : 'opencode auth login pnyx',
             },
             { title: `Mode: ${snapshot.behavior}`, value: 'mode', category: 'Mode' },
             ...(snapshot.candidates.length > 0 && snapshot.locals.length > 0
@@ -158,7 +158,7 @@ export default Plugin.define({
           await context.ui.dialog.alert({
             title: 'PNYX API key',
             message:
-              'OpenCode has no masked setting for plugins, so the key comes from the environment: set PNYX_TOKEN, or "token": "{env:PNYX_TOKEN}" in the plugin options, and restart OpenCode. Never paste the key in an opencode.json of a project.',
+              'In a terminal, run opencode auth login pnyx and paste the key: OpenCode keeps it, and the next prompt checks it, with no restart. opencode auth logout pnyx removes it. PNYX_TOKEN in the environment works too. Never paste the key in an opencode.json.',
           })
         } else if (choice === 'mode') {
           await pickMode(sessionID)

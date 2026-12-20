@@ -1,11 +1,8 @@
-// ~/.config/opencode/opencode.jsonc: PNYX in every project, the token from the environment.
-// Start OpenCode where PNYX_TOKEN is exported.
+// ~/.config/opencode/opencode.jsonc: PNYX in every project. Give it the token once with
+// `opencode auth login pnyx`; nothing about the token goes in this file.
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    {
-      "package": "github:pnyxai/pnyx-opencode-mod#next",
-      "options": { "token": "{env:PNYX_TOKEN}" }
-    }
+    "github:pnyxai/pnyx-opencode-mod#next"
   ]
 }

@@ -35,10 +35,10 @@
 - **It goes to the URL you set.** The default is `https://gateway.pnyxai.com`. The plugin
   takes only an `https://` address (or `http://` on localhost), since your token goes
   with every request.
-- **Your token stays out of config files.** OpenCode has no masked setting for plugins,
-  and `opencode.json` is plain text that a project may commit. Put the token in the
-  `PNYX_TOKEN` environment variable, or reference it as `"{env:PNYX_TOKEN}"` or
-  `"{file:~/.pnyx-token}"`. Never paste it in a project's `opencode.json`.
+- **Your token stays out of config files.** `opencode auth login pnyx` keeps it in
+  OpenCode's own database (on Linux `~/.local/share/opencode/opencode.db`, readable only by
+  you), as OpenCode keeps a provider's key: as is, not encrypted. `opencode.json` is plain text that a
+  project may commit: never paste the token there.
 - **`/pnyx off` stops it for the current session only.** A new session sends again.
   `/pnyx off project` stops it for the OpenCode project you are in, in this and every
   later session. To stop it everywhere, remove the plugin from `plugins` or add
@@ -115,12 +115,15 @@ Until 0.1.0 is final there is only a release candidate, on `next`: add
 `github:pnyxai/pnyx-opencode-mod#next` instead. Later, `#next` is also where candidates come
 before they are final. `opencode plugin update` brings a newer release of that branch.
 
-Then export your token where you start OpenCode, and restart it (`opencode service
-restart` if you use the background service):
+Then give OpenCode your token, once. Paste it when asked:
 
 ```bash
-export PNYX_TOKEN=…
+opencode auth login pnyx
 ```
+
+No restart: the next prompt checks it with PNYX, and the ones after go through PNYX. `opencode auth logout pnyx` removes it. Instead,
+`PNYX_TOKEN` in the environment where OpenCode starts also works; a token from
+`opencode auth login` wins over it.
 
 On first start, the TUI proposes a map of your OpenCode models: the ones with a PNYX model
 of the same name, and a suggestion for the ones without. Nothing is sent to PNYX until you
@@ -131,7 +134,7 @@ accept it. Edit it any time with `/pnyx setup`. More configurations are in
 
 | Option | Default | What it does |
 |---|---|---|
-| `token` | `PNYX_TOKEN` from the environment | Your PNYX token. Use `"{env:PNYX_TOKEN}"` or `"{file:…}"`, never the token itself |
+| `token` | none | Your PNYX token, used only when neither `opencode auth login pnyx` nor `PNYX_TOKEN` gives one. Use `"{file:…}"` or `"{env:…}"`, never the token itself |
 | `url` | `https://gateway.pnyxai.com` | The PNYX URL until `/pnyx setup` saves another. Same rules: `https://`, or `http://` on localhost, no user name |
 | `remote` | `false` | Remote mode: PNYX may answer a request with a remote model of your routing profile. See [Remote models](#remote-models) |
 | `models` | none | For a model OpenCode offers, keyed `provider/model`: the PNYX model it stands for, its prices in USD per million tokens, or both. Wins over the map. See [Prices](#prices-pnyx-sees) |
@@ -278,7 +281,6 @@ OpenCode, so set it in `models`, in USD per million tokens:
 
 ```jsonc
 "options": {
-  "token": "{env:PNYX_TOKEN}",
   "models": {
     // A model on your machine: it stands for qwen3.8-flash and costs nothing.
     "ollama/qwen3.8-flash": { "input": 0, "output": 0, "cache": 0 },

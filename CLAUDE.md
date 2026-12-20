@@ -33,7 +33,9 @@ An OpenCode plugin: PNYX recommends a model for each request and keeps a trace. 
 - In remote mode the provider's own request goes to PNYX: only the PNYX token goes with
   it, never the provider's headers or key (`askRemote`, tested in unit tests and
   `bun run e2e:remote`).
-- The token never goes in an `opencode.json` as is: `{env:PNYX_TOKEN}` or `{file:…}`.
+- The token comes from `opencode auth login pnyx` (OpenCode's integration store) or
+  `PNYX_TOKEN`; never in an `opencode.json` as is. Never `opencode auth login --answer`:
+  OpenCode logs its arguments.
 - A relay call writes a trace and can cost money: run real ones on purpose only. The
   tests and `bun run e2e` only talk to the stub on 127.0.0.1.
 

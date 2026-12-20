@@ -57,10 +57,152 @@ describe('the start check', () => {
     expect(fake.core.snapshot('ses_main').line).toEqual({
       facts: ['API key required'],
       color: 'red',
-      command: 'set PNYX_TOKEN and restart OpenCode',
+      command: 'opencode auth login pnyx',
     })
     expect(await resolveOn(fake)).toEqual({ providerID: 'anthropic', id: 'claude-opus-5-5' })
     expect(fake.received).toEqual([])
+  })
+
+  test('a token set later with opencode auth login counts from the next prompt, with no restart', async () => {
+    const world: World = { ...READY, token: '' }
+    const fake = await started(world)
+    world.token = TOKEN
+    // The first prompt sets off the check and goes on unasked; the next one goes to PNYX.
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(0)
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Connected'])
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(1)
+    expect(fake.relays()[0]!.headers['authorization']).toBe(`Bearer ${TOKEN}`)
+  })
+
+  test('a token changed with opencode auth login replaces the old one once PNYX takes it', async () => {
+    const world: World = { ...READY }
+    const fake = await started(world)
+    world.token = 'fake-token-after-login-456'
+    await resolveOn(fake)
+    await resolveOn(fake)
+    expect(fake.relays().map(one => one.headers['authorization'])).toEqual(['Bearer fake-token-after-login-456'])
+  })
+
+  test('a token refused with 401, then replaced, goes on in the stopped session', async () => {
+    const world: World = { ...READY }
+    const fake = await started(world)
+    fake.routes.relay = { status: 401, body: { message: 'token expired' } }
+    await resolveOn(fake)
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Stopped for this session (token expired)'])
+    world.token = 'fake-token-after-login-456'
+    fake.routes.relay = recommends(TAG.opus)
+    await resolveOn(fake)
+    await resolveOn(fake)
+    expect(fake.relays()).toHaveLength(2)
+    expect(fake.core.snapshot('ses_main').line.facts).not.toContain('Stopped for this session (token expired)')
+  })
+
+  test('a token removed with opencode auth logout stops the calls at the next prompt', async () => {
+    const world: World = { ...READY }
+    const fake = await started(world)
+    world.token = ''
+    // The start check's storage reads take a moment: the prompt must not relay meanwhile.
+    const get = fake.host.storage.get
+    let release = () => {}
+    const held = new Promise<void>(resolve => (release = resolve))
+    fake.host.storage.get = async key => (key === 'map' ? held.then(() => get(key)) : get(key))
+    const before = fake.received.length
+    expect(await resolveOn(fake)).toEqual({ providerID: 'anthropic', id: 'claude-opus-5-5' })
+    expect(fake.received.slice(before)).toEqual([])
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['API key required'])
+    release()
+  })
+
+  test('a token that appears later also starts the health check', async () => {
+    const world: World = { ...READY, token: '' }
+    const fake = await started(world)
+    await fake.clock.advance(HEALTH_EVERY_MS)
+    expect(fake.received).toEqual([])
+    world.token = TOKEN
+    await resolveOn(fake)
+    const before = fake.received.length
+    await fake.clock.advance(HEALTH_EVERY_MS)
+    expect(fake.received.slice(before).map(one => one.path)).toEqual(['/healthz'])
+  })
+
+  test('prompts at once with a new token check it with PNYX once', async () => {
+    const world: World = { ...READY, token: '' }
+    const fake = await started(world)
+    world.token = TOKEN
+    await Promise.all([resolveOn(fake), resolveOn(fake, { sessionID: 'ses_two' })])
+    expect(fake.received.filter(one => one.path.startsWith('/insights/models'))).toHaveLength(1)
+  })
+
+  test('a prompt during the start check starts no other', async () => {
+    const fake = fakeOpenCode(READY)
+    await Promise.all([resolveOn(fake), fake.core.start()])
+    expect(fake.received.filter(one => one.path.startsWith('/insights/models'))).toHaveLength(1)
+    const before = fake.received.length
+    await fake.clock.advance(HEALTH_EVERY_MS)
+    expect(fake.received.slice(before).map(one => one.path)).toEqual(['/healthz'])
+  })
+
+  test('a prompt never waits for the start check, even with a new token', async () => {
+    const world: World = { ...READY, token: '' }
+    const fake = await started(world)
+    world.token = TOKEN
+    fake.routes.models = { ...fake.routes.models!, delayMs: 60_000 } as never
+    const resolving = resolveOn(fake, { waitMs: 0 })
+    const waiting = new Promise(resolve => setTimeout(() => resolve('waiting'), 200))
+    expect(await Promise.race([resolving, waiting])).toEqual({
+      providerID: 'anthropic',
+      id: 'claude-opus-5-5',
+    })
+  })
+
+  test('the band reads a new token at once and never waits for its check', async () => {
+    const world: World = { ...READY, token: '' }
+    const fake = await started(world)
+    world.token = TOKEN
+    fake.routes.models = { ...fake.routes.models!, delayMs: 60_000 } as never
+    const waiting = new Promise(resolve => setTimeout(() => resolve('waiting'), 200))
+    expect(await Promise.race([fake.core.refreshLocals().then(() => 'read'), waiting])).toBe('read')
+    expect(fake.core.snapshot('ses_main')).toMatchObject({ keyState: 'Set', line: { facts: ['Checking…'] } })
+  })
+
+  test('a start that failed is tried again at the next prompt', async () => {
+    const world: World = { ...READY, token: '' }
+    const fake = await started(world)
+    world.token = TOKEN
+    const get = fake.host.storage.get
+    fake.host.storage.get = async key => {
+      if (key === 'map') throw new Error('storage failed')
+      return get(key)
+    }
+    expect(await resolveOn(fake)).toEqual({ providerID: 'anthropic', id: 'claude-opus-5-5' })
+    fake.host.storage.get = get
+    await resolveOn(fake)
+    await resolveOn(fake)
+    expect(fake.core.snapshot('ses_main').line.facts).toEqual(['Connected'])
+    expect(fake.relays().length).toBeGreaterThan(0)
+  })
+
+  test('a new token lets go only the sessions a refused token stopped', async () => {
+    const world: World = { ...READY }
+    const fake = await started(world)
+    fake.routes.relay = { status: 402, body: { message: 'no balance' } }
+    await resolveOn(fake, { sessionID: 'ses_poor' })
+    world.token = 'fake-token-after-login-456'
+    fake.routes.relay = recommends(TAG.opus)
+    await resolveOn(fake)
+    await resolveOn(fake)
+    expect(fake.core.snapshot('ses_poor').line.facts).toEqual(['Stopped for this session (no balance)'])
+  })
+
+  test('when the token cannot be read, the last one stays', async () => {
+    const world: World = { ...READY }
+    const fake = await started(world)
+    world.token = null
+    await resolveOn(fake)
+    expect(fake.relays().at(-1)!.headers['authorization']).toBe(`Bearer ${TOKEN}`)
+    expect(fake.logs.some(line => line.startsWith('The PNYX token could not be read, the last one stays'))).toBe(true)
   })
 
   test('with a token and a map, the band says Connected, the mode and the balance', async () => {
@@ -676,6 +818,19 @@ describe('turning it off', () => {
 })
 
 describe('usage and spend', () => {
+  test('a usage update goes with the token its relay went with, even after a login', async () => {
+    const world: World = { ...READY }
+    const fake = await started(world)
+    fake.routes.relay = recommends(TAG.opus, 'trace-42')
+    await resolveOn(fake)
+    const t = fake.clock.now()
+    fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, t)
+    world.token = 'fake-token-after-login-456'
+    await fake.core.command('ses_other', '')
+    await fake.core.stepEnded('msg_1', { input: 10, output: 5, cache: { read: 0, write: 0 } }, t + 900, true)
+    expect(fake.usages().map(one => one.headers['authorization'])).toEqual([`Bearer ${TOKEN}`])
+  })
+
   test("each step's usage goes to its trace, timed from the dispatch", async () => {
     const fake = await started()
     fake.routes.relay = recommends(TAG.opus, 'trace-42')
@@ -811,7 +966,7 @@ describe('setup', () => {
     )
     const none = await started({ ...READY, token: '' })
     expect(await none.core.command('ses_main', 'balance')).toBe(
-      'PNYX balance not read: there is no token. To set it, set PNYX_TOKEN and restart OpenCode.',
+      'PNYX balance not read: there is no token. To set it, run opencode auth login pnyx.',
     )
     expect(none.received).toEqual([])
   })
@@ -845,6 +1000,43 @@ describe('setup', () => {
       'Balance: $24.9600',
     ])
   })
+})
+
+test('a token set after the start is kept out of errors as well', async () => {
+  const world: World = { ...READY, token: '' }
+  const fake = await started(world)
+  world.token = 'fake-token-set-later-789'
+  fake.routes.relay = new Error('connect ECONNREFUSED with fake-token-set-later-789') as never
+  await resolveOn(fake)
+  expect(JSON.stringify([fake.core.snapshot('ses_main'), fake.emitted, fake.logs])).not.toContain(
+    'fake-token-set-later-789',
+  )
+})
+
+test('a token changed during a relay is kept out of its error', async () => {
+  const world: World = { ...READY }
+  const fake = await started(world)
+  fake.routes.relay = { status: 0, delayMs: 1_000, error: new Error(`boom with ${TOKEN}`) } as never
+  fake.core.step('ses_main', true)
+  const first = fake.core.resolve({
+    sessionID: 'ses_main',
+    kind: 'primary',
+    model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+  })
+  await flush()
+  expect(fake.relays()).toHaveLength(1)
+  world.token = 'fake-token-after-login-456'
+  await fake.core.command('ses_other', '')
+  await fake.clock.advance(10_000)
+  await first
+  const everything = JSON.stringify([
+    fake.core.snapshot('ses_main'),
+    fake.emitted,
+    fake.logs,
+    await fake.core.command('ses_main', ''),
+  ])
+  expect(everything).toContain('boom')
+  expect(everything).not.toContain(TOKEN)
 })
 
 test('the token never reaches the band, a notice, the status or a log', async () => {

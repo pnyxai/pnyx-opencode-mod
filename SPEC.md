@@ -29,10 +29,34 @@ proxy, running PNYX models, and OpenCode Desktop's GUI.
   model provider itself, with the user's own credentials, so PNYX never sees them.
 - **PNYX is called through its relay in sidecar mode.** The plugin declares the mapped
   models as local suppliers; PNYX picks one, records a trace, and runs no model.
-- **The token comes from the environment.** OpenCode has no masked plugin setting:
-  `options` is plain text in `opencode.json` (**read**). The token is `options.token`,
-  meant to be `{env:PNYX_TOKEN}` or `{file:…}`, which OpenCode substitutes (**read**;
-  `{env:…}` **tested**), or else `PNYX_TOKEN`. The TUI never asks for it.
+- **The token comes from `opencode auth login pnyx`.** The plugin registers an integration
+  `pnyx` (`ctx.integration.transform`) with two methods, a key and the env var
+  `PNYX_TOKEN`, and reads `ctx.integration.connection.active('pnyx')` then `.resolve()` on
+  every prompt, `/pnyx` command and dialog read, not only at start. All **tested** on
+  OpenCode 2.6.4 with a probe plugin:
+  - `opencode auth login pnyx` asks for the key in the terminal and stores it in
+    `opencode.db` (mode 0600, the key as is). `auth list` shows "PNYX stored".
+  - A plugin already running sees a login and a logout within its next read, with no
+    reload or restart (polled every 2 s against a running service).
+  - With only `PNYX_TOKEN` set where the server started, `active` is
+    `{type: "env", name: "PNYX_TOKEN"}` and `resolve` gives its value as a key. With both,
+    the stored key wins.
+  - The bare `opencode auth login` picker opened on "Popular" without PNYX in view, so the
+    docs name the target: `opencode auth login pnyx`.
+  - `--answer key=…` failed ("Unknown form field: key") and would put the key in OpenCode's
+    log as an argument: the docs give only the interactive form.
+
+  `options.token` (`{file:…}` or `{env:…}`, which OpenCode substitutes, **read**; `{env:…}`
+  **tested**) is used only when neither gives a token. `opencode.json` is plain text that a
+  project may commit, so the token is never written there as is. A new, changed or removed
+  token restarts the start check (3.1) at the next read. `/pnyx` waits for that check; the
+  band and a prompt never do: it sets the check off and goes on as during the start
+  check, so the first prompt after a login goes on unasked and the next one goes to PNYX
+  (unit-tested). A check that throws is tried again at the next read, and a read that
+  throws keeps the last token. A request's answer is cleaned of the token it went with,
+  and its trace's usage update goes with that token, even if a login changed it meanwhile;
+  after a logout, no request goes out before the check says "API key required"
+  (unit-tested). The TUI never asks for the token itself: `ctx.ui` has no masked prompt (**read**).
 - **The URL, the mode and the model map live in the plugin's storage** (`ctx.storage`,
   **tested**), shared by every session of the server, and are set with `/pnyx setup` and
   `/pnyx mode`. `options.url` is the default URL until one is saved.
@@ -70,7 +94,7 @@ the token and carries the balance in `Pnyx-Budget-Total-Usd`.
 
 | Result | Band | Relays |
 |---|---|---|
-| no token | red "API key required", with "set PNYX_TOKEN and restart OpenCode"; no request | off |
+| no token | red "API key required", with "opencode auth login pnyx"; no request | off |
 | 200, no map | yellow "No model map, see /pnyx setup", and the first-map dialog (3.2) | off |
 | 200, map saved | green "Connected", the mode, the TUI's model, the balance | on |
 | 401 | red, PNYX's reason ("Invalid token", "Token expired"…), portal | off |
@@ -285,8 +309,10 @@ on Opus in under a second).
 
 A refusal interrupts nobody. The band shows PNYX's reason with the portal,
 `https://app.pnyxai.com`. The request goes on unchanged and without waiting, and no relay
-follows in that session. `/pnyx` asks PNYX again after a refusal, so a fixed token or a
-topped-up balance takes effect without a new session.
+follows in that session. `/pnyx` asks PNYX again after a refusal, so a topped-up balance
+takes effect without a new session. A new token from `opencode auth login pnyx` needs no
+`/pnyx`: the next prompt reads it and sets off its check, and once PNYX takes it, the
+sessions a refused token (401) stopped go on; a stop for another reason stays (unit-tested).
 
 ### 3.8 The balance
 
@@ -422,13 +448,16 @@ any answer or error before it is read.
   Anthropic and Gemini APIs and the gateway stub, in a throwaway `HOME`: one prompt on each
   provider, each moved inside its provider (Opus to Haiku 4.5, Gemini 3.1 Pro to Gemini 3
   Flash). OpenCode 2.6.4 calls Gemini models through Google's Interactions API
-  (`POST /v1beta/interactions`, **tested**), so that is what `fake-gemini.mjs` answers. It is
-  not part of `bun test` because it needs the OpenCode binary.
+  (`POST /v1beta/interactions`, **tested**), so that is what `fake-gemini.mjs` answers. The
+  token is stored with `opencode auth import`, as `opencode auth login pnyx` stores it, with a
+  different `PNYX_TOKEN` in the environment: the relay must carry the stored one. It is not
+  part of `bun test` because it needs the OpenCode binary.
 - `bun run e2e:remote` (`scripts/e2e-remote.ts`) does the same with `remote: true`, in
   four prompts: a remote text answer (no local call), a remote tool call that OpenCode
   runs before the remote model's answer, a local pick in `switch` that moves the prompt's
   next request to Haiku 4.5, and a prompt on Gemini, whose format PNYX does not take, that
-  goes to Google unchanged. It checks the provider key never reached the stub.
+  goes to Google unchanged. It checks the provider key never reached the stub. Its token
+  comes only from the `token` option, as `{file:…}`.
 - The TUI was run by hand in `tmux` against the same setup.
 - CI (`.github/workflows/check.yml`) runs the unit tests, the typecheck and the format
   check on every push to `main` and every pull request; the end-to-end runs need the
@@ -462,6 +491,15 @@ any answer or error before it is read.
   Responses go to PNYX; a WebSocket transport was not checked.
 - **No Desktop UI.** OpenCode Desktop gets the server part only: relays, traces,
   `observe` and `switch`; `ask` finds nobody to ask.
+- **The stored token is not encrypted.** `opencode auth login pnyx` keeps it as is in
+  OpenCode's `opencode.db`, readable only by the user (mode 0600, seen on Linux), as
+  OpenCode keeps a provider's key.
+- **The band follows a login at the next prompt or `/pnyx`.** Nothing reads the token
+  between them, so a band that says "API key required" stays until then (seen in a real
+  TUI), and that first prompt goes on without PNYX.
+- **A first login after the TUI opened gets no map dialog.** The TUI offers the first map
+  when a session's band first draws; after a later login the band says "No model map, see
+  /pnyx setup" instead, and `/pnyx setup` saves it (seen in a real TUI).
 
 ## 8. Open questions
 
@@ -478,6 +516,8 @@ any answer or error before it is read.
   into the request's format for every pair of formats was not checked.
 - **Which remote models a profile has.** The plugin cannot list them, so the band names a
   remote model only once it answered (`Pnyx-Trace-Supplier`).
+- **Signing in from Desktop.** Whether OpenCode Desktop lists the `pnyx` integration and
+  asks for its key, as `opencode auth login` does, was not checked.
 - **Prices kept by hand.** As in the Claude Code mod; OpenCode's catalog has prices too,
   which could replace the table one day (D15).
 

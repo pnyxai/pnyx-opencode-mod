@@ -77,6 +77,8 @@ export type SessionState = {
   stopped: string | null
   /** The stop is one that `/pnyx` cannot see fixed: a charge, or the profile. */
   isStopFinal: boolean
+  /** PNYX refused the token (401): a new token lets the session go on. */
+  isTokenStop: boolean
   relays: Relays
   /** What happened to the last request that went to PNYX, and how long PNYX took. */
   lastRequest: Outcome | null

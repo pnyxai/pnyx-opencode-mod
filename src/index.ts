@@ -26,13 +26,18 @@ const realClock: Clock = {
   },
 }
 
+/** The integration `opencode auth login pnyx` stores the token for, read on each call. */
+const INTEGRATION = 'pnyx'
+
 /**
- * The token never sits in a config file as is: `options.token` is meant for
- * `{env:PNYX_TOKEN}` or `{file:…}`, and without it the environment is read.
+ * The token `opencode auth login pnyx` stored, else PNYX_TOKEN, as OpenCode picks them; else
+ * `options.token`, meant for `{env:…}` or `{file:…}`, never the token as is.
  */
-function tokenOf(options: Readonly<Record<string, unknown>>): string {
-  const option = typeof options.token === 'string' ? options.token.trim() : ''
-  return option || (process.env.PNYX_TOKEN ?? '').trim()
+async function tokenOf(ctx: Plugin.Context): Promise<string> {
+  const active = await ctx.integration.connection.active(INTEGRATION)
+  const value = active && (await ctx.integration.connection.resolve(active))
+  if (value?.type === 'key' && value.key.trim()) return value.key
+  return typeof ctx.options.token === 'string' ? ctx.options.token : ''
 }
 
 /** `options.models`: only entries keyed `provider/model` with a model name, prices, or both. */
@@ -91,6 +96,7 @@ export default Plugin.define({
       log: message => console.error(`[pnyx] ${message}`),
       versions: { plugin: pkg.version, opencode: ctx.app.version },
       fetch: (url, init) => fetch(url, init),
+      token: () => tokenOf(ctx),
       locals: async () =>
         (await ctx.model.list()).data
           .filter(model => model.enabled)
@@ -105,7 +111,12 @@ export default Plugin.define({
     }
     const url = typeof ctx.options.url === 'string' ? ctx.options.url : undefined
     const remote = ctx.options.remote === true
-    const core = createCore(host, tokenOf(ctx.options), { url, remote, models: modelsOf(ctx.options) })
+    await ctx.integration.transform(editor => {
+      editor.update(INTEGRATION, integration => void (integration.name = 'PNYX'))
+      editor.method.update({ integrationID: INTEGRATION, method: { type: 'key', label: 'PNYX API key' } })
+      editor.method.update({ integrationID: INTEGRATION, method: { type: 'env', names: ['PNYX_TOKEN'] } })
+    })
+    const core = createCore(host, { url, remote, models: modelsOf(ctx.options) })
 
     const rpc = await ctx.rpc.register(Pnyx, {
       state: async input => {

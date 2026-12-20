@@ -73,7 +73,9 @@ const numberOf = (value: string | undefined) => {
  * routing profile may pick a remote model. Only the PNYX token goes with it: the provider's
  * own key and headers stay in OpenCode, and secrets in the content are redacted.
  */
-export async function askRemote(fetch: Fetch, connection: Connection, request: RemoteRequest): Promise<RemoteOutcome> {
+export async function askRemote(fetch: Fetch, current: Connection, request: RemoteRequest): Promise<RemoteOutcome> {
+  // The token this request goes with, kept out of its answer even if a login changes it meanwhile.
+  const connection = { ...current }
   const { path, rows, sessionID, timeoutMs = REMOTE_WAIT_MS } = request
   const body = JSON.stringify(redactedDeep({ ...request.body, model: 'PNYX/router' }, [connection.token]))
   if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) return { kind: 'local', relayed: { kind: 'too-large' } }

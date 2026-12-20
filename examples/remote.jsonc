@@ -7,7 +7,6 @@
     {
       "package": "github:pnyxai/pnyx-opencode-mod#next",
       "options": {
-        "token": "{env:PNYX_TOKEN}",
         "remote": true,
         // Keyed provider/model as OpenCode names it. Prices in USD per million tokens, in
         // the order input, output, cache read; one left out is the one PNYX knows, 0 is free.

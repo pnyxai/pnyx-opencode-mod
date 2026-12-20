@@ -22,8 +22,8 @@ export const RETRY_MS = 15 * 60_000
 
 export const DEFAULT_URL = 'https://gateway.pnyxai.com'
 const DEFAULT_BEHAVIOR: Behavior = 'ask'
-/** Where the API key is set: OpenCode has no masked plugin setting, so it comes from the environment. */
-export const SET_TOKEN = 'set PNYX_TOKEN and restart OpenCode'
+/** Where the API key is set: OpenCode keeps it, and the plugin reads it on each call. */
+export const SET_TOKEN = 'opencode auth login pnyx'
 const NO_TRACES = 'No traces will be recorded'
 /** PNYX's portal, where a user signs in to see the token and the balance */
 export const PORTAL = 'https://app.pnyxai.com'
@@ -70,6 +70,8 @@ export type Host = {
   versions: { plugin: string; opencode: string }
   /** Every model OpenCode offers, with its prices. */
   locals: () => Promise<readonly LocalModel[]>
+  /** The PNYX token OpenCode holds now: `opencode auth login pnyx`, the environment, or the plugin options. */
+  token: () => Promise<string>
   /** Remote mode: a fetch whose answer can stream. */
   fetch?: Fetch
 }
@@ -86,7 +88,8 @@ export type Emitted =
 export type Resolve = { sessionID: string; kind: string; model: ModelRef }
 
 type Pressed = 'yes' | 'no'
-type Answered = { answer: Relayed; seconds: string }
+/** `token`: the one the relay went with, for its trace's usage update. */
+type Answered = { answer: Relayed; seconds: string; token?: string }
 
 /** A relay waiting for its step, then the step it was made for. */
 type Pending = { relayed: Promise<Answered>; startedAt: number }
@@ -258,6 +261,7 @@ const newSession = (): SessionState => ({
   spend: { cost: 0, requests: {}, remote: 0 },
   stopped: null,
   isStopFinal: false,
+  isTokenStop: false,
   relays: { recommended: 0, late: 0, failed: 0, remote: 0, lastError: null },
   lastRequest: null,
   prompt: 0,
@@ -276,7 +280,7 @@ export type Configured = {
   models?: Readonly<Record<string, ModelOption>>
 }
 
-export function createCore(host: Host, token: string, configured: Configured = {}) {
+export function createCore(host: Host, configured: Configured = {}) {
   const { clock } = host
   // A URL from the plugin options stands in for the gateway's until one is set in /pnyx setup.
   const defaultUrl =
@@ -284,7 +288,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
   if (configured.url && defaultUrl === DEFAULT_URL) host.log(urlProblemOf(configured.url)!)
   const connection: Connection = {
     url: defaultUrl,
-    token,
+    token: '',
     agent: `pnyx-opencode-mod/${host.versions.plugin} opencode/${host.versions.opencode}`,
   }
   const shared: Shared = {
@@ -335,6 +339,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
    * may list a provider's models only some time after the plugin loads.
    */
   async function refreshLocals(): Promise<void> {
+    await followToken(false)
     await readLocals()
     if (offering) shared.proposal = proposeMap(locals, shared.models, options)
   }
@@ -554,6 +559,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
         decided(sessionID, { text: `Stopped for this session (${relayed.message})`, seconds }, '▲')
         state.stopped = relayed.message
         state.isStopFinal = relayed.isFinal
+        state.isTokenStop = relayed.status === 401
         // A refused token or balance refuses every session: the next ones start refused, as after a start check.
         if (relayed.status === 401) shared.check = { kind: 'invalid-token', reason: relayed.message }
         if (relayed.status === 402) shared.check = { kind: 'no-balance', reason: relayed.message }
@@ -661,6 +667,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
   async function resolve({ sessionID, kind, model }: Resolve): Promise<ModelRef> {
     // Titles, compactions and `generate` are OpenCode's own requests, not the conversation's.
     if (kind !== 'primary') return model
+    await followToken(false)
     await meet(sessionID)
     const state = sessionOf(sessionID)
     const isSubagent = (await parentOf(sessionID)) !== null
@@ -698,15 +705,21 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
     const startedAt = clock.now()
     let isLate = false
+    const sentWith = connection.token
     const relayed = (async (): Promise<Relayed> => {
       const messages = await host.conversation(sessionID)
       return relay(host.http, connection, declared, messages, await rootOf(sessionID))
     })()
-      .catch((error): Relayed => ({ kind: 'failed', message: String(error).replaceAll(token || '\0', '[token]') }))
+      .catch(
+        (error): Relayed => ({
+          kind: 'failed',
+          message: String(error).replaceAll(sentWith || '\0', '[token]'),
+        }),
+      )
       .then(async (answer): Promise<Answered> => {
         const seconds = ((clock.now() - startedAt) / 1000).toFixed(1)
         await record(sessionID, answer, isLate, seconds)
-        return { answer, seconds }
+        return { answer, seconds, token: sentWith }
       })
     pending.set(sessionID, { relayed, startedAt })
 
@@ -811,13 +824,13 @@ export function createCore(host: Host, token: string, configured: Configured = {
     if (!step) return
     steps.delete(messageID)
     const state = sessionOf(step.sessionID)
-    const { answer } = await step.relayed
+    const { answer, token = connection.token } = await step.relayed
     // A remote answer was counted at its exact cost when it came, and PNYX keeps its own usage.
     if (answer.kind === 'remote') return changed(step.sessionID)
     if (isDone && cost !== null && (await parentOf(step.sessionID)) === null) await addSpend(state, step.model, cost)
 
     if (answer.kind !== 'recommended') return
-    const error = await reportUsage(host.http, connection, answer.traceId, {
+    const error = await reportUsage(host.http, { ...connection, token }, answer.traceId, {
       tokens: isDone ? tokens : null,
       firstTokenMs: step.firstToken === null ? -1 : step.firstToken - step.started,
       totalMs: at - step.started,
@@ -886,6 +899,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
    */
   async function request({ sessionID, kind, model, url, body }: Outgoing): Promise<Response | null> {
     if (!shared.remote || kind !== 'primary') return null
+    await followToken(false)
     await meet(sessionID)
     const state = sessionOf(sessionID)
     const { check, limitedUntil } = shared
@@ -905,6 +919,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     const rows = await rowsFor(model)
     const isSubagent = (await parentOf(sessionID)) !== null
     const startedAt = clock.now()
+    const sentWith = connection.token
     const outcome = await askRemote(host.fetch!, connection, {
       path,
       body: json,
@@ -929,7 +944,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
     const { relayed } = outcome
     if (relayed.kind === 'failed') failedPrompt.set(sessionID, state.prompt)
-    attach(sessionID, Promise.resolve({ answer: relayed, seconds }))
+    attach(sessionID, Promise.resolve({ answer: relayed, seconds, token: sentWith }))
     await record(sessionID, relayed, false, seconds)
     // Only the prompt's first answer decides, and a subagent's never does.
     if (relayed.kind === 'recommended' && !isSubagent && decidedPrompt.get(sessionID) !== state.prompt) {
@@ -986,7 +1001,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
     return {
       version: host.versions.plugin,
       url: shared.url,
-      keyState: !token
+      keyState: !connection.token
         ? 'Missing'
         : shared.check.kind === 'invalid-token' || shared.check.kind === 'forbidden'
           ? 'Rejected'
@@ -1059,7 +1074,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
   }
 
   async function describeBalance(): Promise<string> {
-    if (!connection.token) return `PNYX balance not read: there is no token. To set it, ${SET_TOKEN}.`
+    if (!connection.token) return `PNYX balance not read: there is no token. To set it, run ${SET_TOKEN}.`
     const balance = await fetchBalance(host.http, connection)
     const usd = (value: number) => value.toFixed(4)
     switch (balance.kind) {
@@ -1088,6 +1103,7 @@ export function createCore(host: Host, token: string, configured: Configured = {
 
   /** `/pnyx …` as typed; the TUI opens its own dialogs for `setup` and a bare `mode`. */
   async function command(sessionID: string, args: string): Promise<string> {
+    await followToken(true)
     const [word = '', choice] = args.trim().split(/\s+/)
     const state = sessionOf(sessionID)
     switch (word) {
@@ -1125,8 +1141,55 @@ export function createCore(host: Host, token: string, configured: Configured = {
     }
   }
 
+  async function tokenNow(): Promise<string> {
+    try {
+      return (await host.token()).trim()
+    } catch (error) {
+      host.log(`The PNYX token could not be read, the last one stays: ${error}`)
+      return connection.token
+    }
+  }
+
+  let restarting: Promise<void> | null = null
+
+  /** One start at a time: the plugin's own, and the ones a new token sets off. */
+  function restart(token?: string): Promise<void> {
+    restarting ??= start(token).finally(() => (restarting = null))
+    return restarting
+  }
+
+  /** The token the last start that ran to its end checked; null while none did. */
+  let checkedFor: string | null = null
+
+  /**
+   * A token set, changed or removed with `opencode auth login` is checked at the next call,
+   * with no restart. Only `/pnyx` waits for the check: a prompt or the band never does.
+   */
+  async function followToken(wait: boolean): Promise<void> {
+    const now = await tokenNow()
+    if (!restarting && now === checkedFor) return
+    const checked = restart(now).then(
+      () => {
+        // Sessions a refused token stopped go on with the new one.
+        if (shared.check.kind !== 'ok') return
+        for (const state of sessions.values()) if (state.isTokenStop) state.stopped = null
+      },
+      error => host.log(`check failed: ${error}`),
+    )
+    if (wait) await checked
+  }
+
   /** Checks PNYX, then its health every minute, and ends a 429 pause when it is over. */
-  async function start(): Promise<void> {
+  async function start(known?: string): Promise<void> {
+    const token = known ?? (await tokenNow())
+    connection.token = token
+    checkedFor = null
+    // Until PNYX answers for this token, nothing goes to it with the old check.
+    const check: Check = token ? { kind: 'checking' } : { kind: 'no-token' }
+    if (shared.check.kind !== check.kind) {
+      shared.check = check
+      changed()
+    }
     stopTimers.forEach(stop => stop())
     modelsTriedAt = -Infinity
     stopTimers = [
@@ -1156,10 +1219,11 @@ export function createCore(host: Host, token: string, configured: Configured = {
       )
     }
     await checkSetup()
+    checkedFor = token
   }
 
   return {
-    start,
+    start: restart,
     stop: () => stopTimers.forEach(stop => stop()),
     resolve,
     request,

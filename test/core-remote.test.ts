@@ -11,7 +11,7 @@ import { toMapped } from '../src/map'
 import type { MappedModel } from '../src/types'
 import { MODELS } from './fixtures'
 import { recommends, remoteAnswer } from './gateway-stub'
-import { fakeOpenCode, flush } from './harness'
+import { fakeOpenCode, flush, TOKEN } from './harness'
 import type { Fake, World } from './harness'
 
 const pnyx = (name: string): MappedModel => toMapped(MODELS.find(one => one.model_name === name) as MappedModel)
@@ -265,4 +265,26 @@ describe('what remote mode leaves to the provider', () => {
     expect(await fake.core.request(anthropicRequest())).toBeNull()
     expect(fake.received).toEqual([])
   })
+})
+
+test('a token changed during a remote request is kept out of its error', async () => {
+  const world: World = { ...REMOTE }
+  const fake = await started(world)
+  fake.routes.relay = { status: 0, delayMs: 1_000, error: new Error(`boom with ${TOKEN}`) } as never
+  fake.core.step('ses_main', true)
+  const pending = fake.core.request(anthropicRequest())
+  await flush()
+  expect(fake.relays()).toHaveLength(1)
+  world.token = 'fake-token-after-login-456'
+  await fake.core.command('ses_other', '')
+  await fake.clock.advance(10_000)
+  await pending
+  const everything = JSON.stringify([
+    fake.core.snapshot('ses_main'),
+    fake.emitted,
+    fake.logs,
+    await fake.core.command('ses_main', ''),
+  ])
+  expect(everything).toContain('boom')
+  expect(everything).not.toContain(TOKEN)
 })

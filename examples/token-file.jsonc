@@ -1,5 +1,6 @@
 // ~/.config/opencode/opencode.jsonc: the token read from a file only you can read
-// (chmod 600 ~/.pnyx-token), for a desktop app that does not inherit your shell's variables.
+// (chmod 600 ~/.pnyx-token). Used only when `opencode auth login pnyx` and PNYX_TOKEN give
+// none, such as a machine set up from files.
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [

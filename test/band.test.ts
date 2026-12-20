@@ -40,7 +40,7 @@ test('a missing key names how to set it, in red', async () => {
   const fake = fakeOpenCode({ token: '' })
   await fake.core.start()
   const pieces = firstLine(fake.core.snapshot('ses_main'), null)
-  expect(plain(pieces)).toBe(' PNYX   v9.9.9  Status: API key required  │ set PNYX_TOKEN and restart OpenCode')
+  expect(plain(pieces)).toBe(' PNYX   v9.9.9  Status: API key required  │ opencode auth login pnyx')
   expect(pieces.find(piece => piece.text === 'API key required')?.color).toBe('red')
 })
 

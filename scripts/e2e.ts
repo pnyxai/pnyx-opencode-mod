@@ -1,8 +1,8 @@
 /**
  * End to end against a real OpenCode, with nothing real behind it: a fake Anthropic API
  * (`fake-anthropic.mjs`), a fake Gemini API (`fake-gemini.mjs`) and the PNYX gateway stub, all
- * on 127.0.0.1, made-up provider keys and PNYX token, and a throwaway HOME. Spends nothing,
- * sends nothing out.
+ * on 127.0.0.1, made-up provider keys and PNYX token (stored as `opencode auth login pnyx`
+ * stores it), and a throwaway HOME. Spends nothing, sends nothing out.
  *
  *   OPENCODE_BIN=/path/to/opencode bun run scripts/e2e.ts
  *
@@ -57,7 +57,7 @@ writeFileSync(
         anthropic: { settings: { apiKey: 'fake-key-not-real', baseURL: `http://127.0.0.1:${ANTHROPIC_PORT}/v1` } },
         google: { settings: { apiKey: 'fake-key-not-real', baseURL: `http://127.0.0.1:${GEMINI_PORT}/v1beta` } },
       },
-      plugins: [{ package: ROOT, options: { token: '{env:PNYX_TOKEN}', url: gateway.url } }],
+      plugins: [{ package: ROOT, options: { url: gateway.url } }],
     },
     null,
     2,
@@ -71,11 +71,19 @@ const env = {
   XDG_DATA_HOME: join(HOME, '.local/share'),
   XDG_STATE_HOME: join(HOME, '.local/state'),
   XDG_CACHE_HOME: join(HOME, '.cache'),
-  PNYX_TOKEN: 'fake-pnyx-token-for-e2e',
+  // Loses to the token from opencode auth.
+  PNYX_TOKEN: 'fake-env-token-that-loses',
 }
 
+const PNYX_TOKEN = 'fake-pnyx-token-for-e2e'
+/** What the next `opencode` call reads on stdin. */
+let input = ''
+
 async function opencode(...args: string[]): Promise<string> {
-  const run = Bun.spawn([OPENCODE, ...args], { cwd: PROJECT, env, stdout: 'pipe', stderr: 'pipe' })
+  const run = Bun.spawn([OPENCODE, ...args], { cwd: PROJECT, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  run.stdin.write(input)
+  run.stdin.end()
+  input = ''
   const out = await new Response(run.stdout).text()
   await run.exited
   return out
@@ -101,6 +109,11 @@ const check = (name: string, ok: boolean) => checks.push([name, ok])
 
 try {
   await Bun.spawn(['git', 'init', '-q'], { cwd: PROJECT }).exited
+  // As `opencode auth login pnyx` stores it; a login itself needs a terminal.
+  input = JSON.stringify([
+    { id: 'cred_e2e', integrationID: 'pnyx', label: 'PNYX', active: true, value: { type: 'key', key: PNYX_TOKEN } },
+  ])
+  await opencode('auth', 'import')
   await opencode('service', 'start')
 
   let state = await rpc('state', { sessionID: '' })
@@ -132,6 +145,10 @@ try {
 
   const relays = gateway.received.filter(one => one.path === '/relay/text-generation/v1/messages')
   check('one relay for one request', relays.length === 1)
+  check(
+    'the relay carries the token from opencode auth',
+    relays[0]?.headers['authorization'] === `Bearer ${PNYX_TOKEN}`,
+  )
   check(
     "the relay declared OpenCode's models at OpenCode's prices",
     /(^|,)claude-haiku-4\.5;200000;[\d.]+;[\d.]+/.test(relays[0]?.headers['pnyx-local-suppliers'] ?? ''),

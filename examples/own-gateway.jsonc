@@ -5,7 +5,7 @@
   "plugins": [
     {
       "package": "github:pnyxai/pnyx-opencode-mod#next",
-      "options": { "token": "{env:PNYX_TOKEN}", "url": "http://localhost:8080" }
+      "options": { "url": "http://localhost:8080" }
     }
   ]
 }

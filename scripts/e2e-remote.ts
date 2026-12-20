@@ -42,6 +42,7 @@ async function scenario(
   mkdirSync(home, { recursive: true })
   mkdirSync(project, { recursive: true })
   writeFileSync(join(project, 'notes.md'), '# notes\n')
+  writeFileSync(join(home, 'pnyx-token'), `${PNYX_TOKEN}\n`, { mode: 0o600 })
 
   const gateway = startGateway({ relay })
   const anthropicLog = join(work, 'anthropic.log')
@@ -73,7 +74,7 @@ async function scenario(
           {
             package: ROOT,
             options: {
-              token: '{env:PNYX_TOKEN}',
+              token: `{file:${join(home, 'pnyx-token')}}`,
               url: gateway.url,
               remote: true,
               models: { 'anthropic/claude-opus-5-5': { model: 'x-ai/grok-4.5', input: 5, output: 25, cache: 0.5 } },
@@ -86,15 +87,16 @@ async function scenario(
     ),
   )
 
-  const env = {
+  const env: Record<string, string | undefined> = {
     ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_DATA_HOME: join(home, '.local/share'),
     XDG_STATE_HOME: join(home, '.local/state'),
     XDG_CACHE_HOME: join(home, '.cache'),
-    PNYX_TOKEN,
   }
+  // The token comes only from the option: none from opencode auth or the environment.
+  delete env.PNYX_TOKEN
   const opencode = async (...args: string[]) => {
     const run = Bun.spawn([OPENCODE, ...args], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' })
     const out = await new Response(run.stdout).text()
@@ -160,6 +162,10 @@ try {
     check('1. the answer came from the remote model', run.answer.includes('fake answer from remote gpt-x'))
     check('1. no local call was made', run.agent.length === 0)
     check('1. one PNYX request for one model request', run.relays.length === 1)
+    check(
+      '1. the token comes from the token option',
+      run.relays[0]?.headers['authorization'] === `Bearer ${PNYX_TOKEN}`,
+    )
     check(
       "1. PNYX got OpenCode's request, tools and system included",
       sent.model === 'PNYX/router' && sent.tools?.length > 0 && sent.system !== undefined,

@@ -23,9 +23,12 @@ First public release, ported from the PNYX mod for Claude Code. Needs OpenCode 2
   included. Otherwise the request goes on to its provider.
 - A band above the TUI's prompt with the version, status, mode, model, balance, what the
   session spent at OpenCode's cost, and the last decision.
+- The token is given once with `opencode auth login pnyx` and kept by OpenCode; a token
+  set, changed or removed is checked at the next prompt, with no restart. `PNYX_TOKEN` in the
+  environment works too.
 - Secrets with a known shape are replaced by `[redacted]` before the conversation goes to
   PNYX.
 - `/pnyx`, `/pnyx setup`, `/pnyx setup defaults`, `/pnyx models`, `/pnyx mode`,
   `/pnyx balance`, `/pnyx off`, `/pnyx on`, and `/pnyx off project` / `on project`.
-- Options: `token` (from `PNYX_TOKEN` or `{env:…}`/`{file:…}`, never as is), `url`,
+- Options: `token` (a fallback, as `{file:…}` or `{env:…}`, never as is), `url`,
   `remote`, and `models` for the PNYX model and prices of each local model.
