@@ -1,0 +1,26 @@
+name: Bug report
+description: Something the plugin does wrong
+labels: [bug]
+body:
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin version
+      description: Shown in the band and on the first line of /pnyx.
+      placeholder: 0.1.0-rc.1
+    validations:
+      required: true
+  - type: input
+    id: opencode
+    attributes:
+      label: OpenCode version and where it runs
+      placeholder: 2.6.4, TUI on Linux
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you saw (the exact message helps), and what you expected. A screenshot of the band helps. Never paste your PNYX token or a provider key.
+    validations:
+      required: true

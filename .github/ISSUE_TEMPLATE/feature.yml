@@ -1,0 +1,11 @@
+name: Feature request
+description: Something the plugin should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The situation and what you would like the plugin to do in it.
+    validations:
+      required: true

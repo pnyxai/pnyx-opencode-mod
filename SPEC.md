@@ -430,7 +430,15 @@ any answer or error before it is read.
   next request to Haiku 4.5, and a prompt on Gemini, whose format PNYX does not take, that
   goes to Google unchanged. It checks the provider key never reached the stub.
 - The TUI was run by hand in `tmux` against the same setup.
-- No CI or release workflow yet.
+- CI (`.github/workflows/check.yml`) runs the unit tests, the typecheck and the format
+  check on every push to `main` and every pull request; the end-to-end runs need the
+  OpenCode binary and stay local. A signed tag `vX.Y.Z[-rc.N]` that matches `package.json`
+  runs `release.yml`: the checks, a GitHub release with the changelog's `## X.Y.Z` section,
+  and the `next` branch (a final release also `stable`) moved to the tag.
+- Users install a branch: `opencode plugin add` takes "npm registry or Git package
+  specifier" (**read**, its `--help`). Installing from a local `git+file://…#main` worked
+  and `opencode plugin check` named the commit (**tested**); `github:pnyxai/…#stable` was
+  not tried, since the repository is not public yet.
 
 ## 7. Known limits
 

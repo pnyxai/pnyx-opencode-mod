@@ -5,6 +5,12 @@
 <h1 align="center">PNYX for OpenCode</h1>
 
 <p align="center">
+  <a href="https://github.com/pnyxai/pnyx-opencode-mod/actions/workflows/check.yml"><img src="https://github.com/pnyxai/pnyx-opencode-mod/actions/workflows/check.yml/badge.svg?branch=main" alt="check"></a>
+  <a href="https://github.com/pnyxai/pnyx-opencode-mod/releases"><img src="https://img.shields.io/github/v/release/pnyxai/pnyx-opencode-mod?include_prereleases&sort=semver" alt="release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/pnyxai/pnyx-opencode-mod" alt="license"></a>
+</p>
+
+<p align="center">
   An OpenCode plugin that asks PNYX which model fits each request, and keeps a trace of
   every one in your PNYX account. A port of the PNYX mod for Claude Code.
 </p>
@@ -101,20 +107,13 @@ wins over both.
 You need OpenCode 2.6.4, a PNYX account with a balance, and a token for your routing
 profile. Your account is at [app.pnyxai.com](https://app.pnyxai.com).
 
-This plugin is not published yet. Clone it and add its folder to `plugins` in your global
-OpenCode config, `~/.config/opencode/opencode.jsonc`:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    {
-      "package": "/path/to/pnyx-opencode-mod",
-      "options": { "token": "{env:PNYX_TOKEN}" }
-    }
-  ]
-}
+```bash
+opencode plugin add github:pnyxai/pnyx-opencode-mod#stable
 ```
+
+Until 0.1.0 is final there is only a release candidate, on `next`: add
+`github:pnyxai/pnyx-opencode-mod#next` instead. Later, `#next` is also where candidates come
+before they are final. `opencode plugin update` brings a newer release of that branch.
 
 Then export your token where you start OpenCode, and restart it (`opencode service
 restart` if you use the background service):
@@ -314,9 +313,16 @@ OPENCODE_BIN=/path/to/opencode bun run e2e:remote
 `bun run e2e` and `bun run e2e:remote` start a real OpenCode with fake Anthropic and Gemini
 APIs and the stub, in a throwaway `HOME`, and spend nothing.
 
+To release: set `version` in `package.json`, add its `## X.Y.Z` section to the changelog,
+commit to `main`, then push a signed tag `vX.Y.Z` on that commit. CI checks the tag, the
+version and the changelog, runs the checks, publishes the GitHub release with that section
+as its notes, and moves the `stable` branch, which is what users install. A candidate is
+`X.Y.Z-rc.N` (tag `vX.Y.Z-rc.N`, notes from the `## X.Y.Z` section): CI publishes it as a
+pre-release and moves only `next`; every release moves `next`.
+
 How it is built and why: [`SPEC.md`](SPEC.md). How to work on it: [`CLAUDE.md`](CLAUDE.md).
-Changes: [`CHANGELOG.md`](CHANGELOG.md). To report a
-security problem: [`SECURITY.md`](SECURITY.md).
+To contribute: [`CONTRIBUTING.md`](CONTRIBUTING.md). Changes: [`CHANGELOG.md`](CHANGELOG.md).
+To report a security problem: [`SECURITY.md`](SECURITY.md).
 
 ## License
 

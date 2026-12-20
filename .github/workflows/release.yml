@@ -1,0 +1,53 @@
+name: release
+
+# A release is a signed tag on main whose version matches package.json: vX.Y.Z, or
+# vX.Y.Z-rc.N for a candidate, with notes from the CHANGELOG's section for X.Y.Z.
+# Every release moves the next branch, where candidates are tried; only a final one
+# moves stable, which is what users install.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check the tag
+        id: tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "::error::$GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-rc.N"; exit 1; }
+          declared="$(jq -r .version package.json)"
+          [ "$declared" = "$version" ] || { echo "::error::package.json says $declared, the tag $version"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::the tag is not on main"; exit 1; }
+          final="${version%%-*}"
+          awk -v head="## $final" '$0 == head { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section ## $final"; exit 1; }
+          if [ "$final" != "$version" ]; then
+            { echo "Release candidate for $final."; cat notes.md; } > candidate.md && mv candidate.md notes.md
+            echo "candidate=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+          ${{ steps.tag.outputs.candidate && '--prerelease' || '' }}
+      # Pushes without --force: a branch only moves forward, to a commit that contains it.
+      - name: Move next to the release
+        run: git push origin "$GITHUB_SHA:refs/heads/next"
+      - name: Move stable to the release
+        if: ${{ !steps.tag.outputs.candidate }}
+        run: git push origin "$GITHUB_SHA:refs/heads/stable"
