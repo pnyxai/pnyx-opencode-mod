@@ -61,6 +61,24 @@ export default Plugin.define({
     const [now, setNow] = createSignal(Date.now())
     const asked = new Set<string>()
     let offered = false
+    let openDialogs = 0
+    /** The plugin's dialogs, counted while open, so that no offer covers one. */
+    const dialog = {
+      select: (<T,>(options: Parameters<typeof context.ui.dialog.select<T>>[0]) =>
+        counted(context.ui.dialog.select<T>(options))) as typeof context.ui.dialog.select,
+      prompt: ((options: Parameters<typeof context.ui.dialog.prompt>[0]) =>
+        counted(context.ui.dialog.prompt(options))) as typeof context.ui.dialog.prompt,
+      alert: ((options: Parameters<typeof context.ui.dialog.alert>[0]) =>
+        counted(context.ui.dialog.alert(options))) as typeof context.ui.dialog.alert,
+    }
+    async function counted<T>(opened: Promise<T>): Promise<T> {
+      openDialogs++
+      try {
+        return await opened
+      } finally {
+        openDialogs--
+      }
+    }
 
     const currentSession = () => {
       const route = context.ui.router.current()
@@ -87,12 +105,12 @@ export default Plugin.define({
 
     const say = async (text: string) =>
       text.includes('\n')
-        ? context.ui.dialog.alert({ title: 'PNYX', message: text })
+        ? dialog.alert({ title: 'PNYX', message: text })
         : context.ui.toast.show({ title: 'PNYX', message: text, variant: 'info' })
 
     async function pickMode(sessionID: string | null): Promise<void> {
       const current = (snapshots[sessionID ?? ''] ?? (await refresh(sessionID)))?.behavior
-      const mode = await context.ui.dialog.select({ title: 'PNYX mode', current, options: MODE_OPTIONS })
+      const mode = await dialog.select({ title: 'PNYX mode', current, options: MODE_OPTIONS })
       if (mode) await say(((await pnyx.setMode({ mode }, options)) as Said).text)
     }
 
@@ -104,7 +122,7 @@ export default Plugin.define({
       for (;;) {
         const how = (local: Snapshot['locals'][number]) => mappingOf(local, draft)
         const isSaved = snapshot.saved !== null && JSON.stringify(draft) === JSON.stringify(snapshot.saved)
-        const choice = await context.ui.dialog.select<string>({
+        const choice = await dialog.select<string>({
           title: 'PNYX setup',
           options: [
             { title: `URL: ${snapshot.url}`, value: 'url', category: 'Connection' },
@@ -149,13 +167,13 @@ export default Plugin.define({
         })
         if (!choice) return
         if (choice === 'url') {
-          const typed = await context.ui.dialog.prompt({ title: 'PNYX URL', value: snapshot.url })
+          const typed = await dialog.prompt({ title: 'PNYX URL', value: snapshot.url })
           if (typed) {
             const { error } = (await pnyx.setUrl({ url: typed }, options)) as Saved
             if (error) await say(error)
           }
         } else if (choice === 'key') {
-          await context.ui.dialog.alert({
+          await dialog.alert({
             title: 'PNYX API key',
             message:
               'In a terminal, run opencode auth login pnyx and paste the key: OpenCode keeps it, and the next prompt checks it, with no restart. opencode auth logout pnyx removes it. PNYX_TOKEN in the environment works too. Never paste the key in an opencode.json.',
@@ -169,7 +187,7 @@ export default Plugin.define({
           const local = snapshot.locals.find(one => `model:${one.key}` === choice)
           if (local) {
             const { model } = how(local)
-            const picked = await context.ui.dialog.select<string | null>({
+            const picked = await dialog.select<string | null>({
               title: `PNYX model for ${local.label} (${local.providerID})`,
               current: model?.supplier_string ?? null,
               options: rowOptions(model, snapshot.candidates, local.source === 'suggested' ? local.pnyx : null),
@@ -185,12 +203,12 @@ export default Plugin.define({
     }
 
     /** The first-start proposal and the changes to the map, each offered once per TUI. */
-    async function offer(sessionID: string): Promise<void> {
+    async function offer(sessionID: string, onlyProposal = false): Promise<void> {
       const snapshot = await refresh(sessionID)
-      if (!snapshot || offered) return
+      if (!snapshot || offered || openDialogs > 0) return
       if (snapshot.proposal) {
         offered = true
-        const answer = await context.ui.dialog.select({
+        const answer = await dialog.select({
           title: 'PNYX: which PNYX model stands for each of your models',
           options: [
             { title: 'Use it', value: 'use', description: proposalText(snapshot.locals) },
@@ -203,9 +221,9 @@ export default Plugin.define({
           if (error) await say(error)
         } else if (answer === 'edit') await openSetup(sessionID)
         else await pnyx.notNow({}, options)
-      } else if (snapshot.changes.length > 0) {
+      } else if (!onlyProposal && snapshot.changes.length > 0) {
         offered = true
-        const answer = await context.ui.dialog.select({
+        const answer = await dialog.select({
           title: `PNYX: ${snapshot.changes.join('; ')}.`,
           options: [
             { title: 'Update', value: 'update' },
@@ -221,7 +239,9 @@ export default Plugin.define({
       pnyx.events.on('changed', event => {
         if (!isHere(event.location)) return
         const sessionID = (event.data.sessionID as string | null | undefined) ?? null
-        for (const key of Object.keys(snapshots)) if (sessionID === null || key === sessionID) void refresh(key || null)
+        // A check that ends after the band drew, as after a login, may bring the first map.
+        for (const key of Object.keys(snapshots))
+          if (sessionID === null || key === sessionID) void (key ? offer(key, true) : refresh(null))
       }),
       pnyx.events.on('notice', event => {
         if (!isHere(event.location) || !isShown((event.data.sessionID as string | null | undefined) ?? null)) return
@@ -240,7 +260,7 @@ export default Plugin.define({
         await pnyx.seen({ id }, options)
         // The question closes itself, and keeps the model, when its time is up.
         const timer = setTimeout(() => context.ui.dialog.clear(), Math.max(0, until - Date.now()))
-        const pressed = await context.ui.dialog.select<'yes' | 'no'>({
+        const pressed = await dialog.select<'yes' | 'no'>({
           title: `PNYX recommends ${pick} · switch from ${from}?`,
           options: [
             { title: `Switch to ${pick}`, value: 'yes', description: 'This prompt runs on it' },

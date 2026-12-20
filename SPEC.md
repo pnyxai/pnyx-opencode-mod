@@ -163,7 +163,9 @@ offers it in a dialog when a session opens: [Use it] [Edit] [Not now]. "Use it" 
 suggestions included. "Not now", Esc, or no TUI saves nothing; the next session offers it
 again. A session that is off is not offered it. Nothing is relayed before a map is saved.
 `/pnyx setup defaults` forgets the stored URL and mode, checks PNYX, and saves the map PNYX
-proposes; it never touches the token.
+proposes, with or without a map before; it never touches the token. The TUI offers the
+first map when a session's band draws and again whenever the plugin's state changes, so a
+check that ends later, as after a login, still brings it.
 
 **Later starts.** A mapped model gone from PNYX is offered once per TUI in a dialog
 [Update] [Keep as is]. "Keep as is"
@@ -500,9 +502,6 @@ any answer or error before it is read.
 - **The band follows a login at the next prompt or `/pnyx`.** Nothing reads the token
   between them, so a band that says "API key required" stays until then (seen in a real
   TUI), and that first prompt goes on without PNYX.
-- **A first login after the TUI opened gets no map dialog.** The TUI offers the first map
-  when a session's band first draws; after a later login the band says "No model map, see
-  /pnyx setup" instead, and `/pnyx setup` saves it (seen in a real TUI).
 
 ## 8. Open questions
 

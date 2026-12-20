@@ -956,6 +956,17 @@ describe('setup', () => {
     expect(fake.stored.behavior).toBeUndefined()
   })
 
+  test('/pnyx setup defaults with no map yet saves the map PNYX proposes', async () => {
+    const fake = await started({
+      locals: [...LOCALS, google('gemini-3.6-flash', 'Gemini 3.6 Flash', 0.3, 2.5)],
+      stored: {},
+    })
+    expect(await fake.core.command('ses_main', 'setup defaults')).toBe(
+      'PNYX defaults: URL https://gateway.pnyxai.com, mode Ask, the models PNYX proposes. The API key is unchanged.',
+    )
+    expect(fake.stored.map).toEqual({ 'google/gemini-3.6-flash': pnyx('google/gemini-3-flash-preview') })
+  })
+
   test('the setup lists every model OpenCode offers with its PNYX model and where it comes from', async () => {
     const fake = await started({
       stored: {

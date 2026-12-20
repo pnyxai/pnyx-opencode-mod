@@ -435,14 +435,12 @@ export function createCore(host: Host, configured: Configured = {}) {
     await host.storage.remove('url')
     await host.storage.remove('behavior')
     for (const state of sessions.values()) state.decided = null
-    const hadMap = mapOf(await host.storage.get('map')) !== null
     await checkSetup()
 
     const said = `PNYX defaults: URL ${defaultUrl}, mode ${capitalized(DEFAULT_BEHAVIOR)}`
     if (!connection.token) return `${said}. The models stay as they are until the API key is set: ${SET_TOKEN}`
     if (shared.check.kind !== 'ok')
       return `${said}. The models stay as they are: PNYX is ${describeCheck(shared.check)}.`
-    if (!hadMap) return `${said}. PNYX proposes a model map: answer it with /pnyx setup.`
     const proposal = proposeMap(await readLocals(), shared.models, options)
     if (!proposal) return `${said}. The models stay as they are: PNYX has none to propose.`
     await saveMap(proposal)
