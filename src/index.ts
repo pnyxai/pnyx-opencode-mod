@@ -19,6 +19,7 @@ const STEP_EVENTS = [
 
 const realClock: Clock = {
   now: () => Date.now(),
+  elapsed: () => performance.now(),
   sleep: ms => new Promise(resolve => setTimeout(resolve, Math.max(0, ms))),
   every: (ms, run) => {
     const timer = setInterval(run, ms)

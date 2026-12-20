@@ -36,6 +36,8 @@ const CHANGE_BEHAVIOR = 'Use /pnyx mode observe, ask or switch.'
 
 export type Clock = {
   now: () => number
+  /** Milliseconds on a clock that only goes forward, for durations: a resync of the system clock moves `now`. */
+  elapsed: () => number
   sleep: (ms: number) => Promise<void>
   /** Runs `run` every `ms` until the returned function is called. */
   every: (ms: number, run: () => void) => () => void
@@ -704,6 +706,7 @@ export function createCore(host: Host, configured: Configured = {}) {
     }
 
     const startedAt = clock.now()
+    const sentAt = clock.elapsed()
     let isLate = false
     const sentWith = connection.token
     const relayed = (async (): Promise<Relayed> => {
@@ -717,7 +720,7 @@ export function createCore(host: Host, configured: Configured = {}) {
         }),
       )
       .then(async (answer): Promise<Answered> => {
-        const seconds = ((clock.now() - startedAt) / 1000).toFixed(1)
+        const seconds = ((clock.elapsed() - sentAt) / 1000).toFixed(1)
         await record(sessionID, answer, isLate, seconds)
         return { answer, seconds, token: sentWith }
       })
@@ -918,7 +921,7 @@ export function createCore(host: Host, configured: Configured = {}) {
 
     const rows = await rowsFor(model)
     const isSubagent = (await parentOf(sessionID)) !== null
-    const startedAt = clock.now()
+    const sentAt = clock.elapsed()
     const sentWith = connection.token
     const outcome = await askRemote(host.fetch!, connection, {
       path,
@@ -926,7 +929,7 @@ export function createCore(host: Host, configured: Configured = {}) {
       rows,
       sessionID: await rootOf(sessionID),
     })
-    const seconds = ((clock.now() - startedAt) / 1000).toFixed(1)
+    const seconds = ((clock.elapsed() - sentAt) / 1000).toFixed(1)
 
     if (outcome.kind === 'remote') {
       const { traceId, cost, balance, supplier } = outcome

@@ -20,11 +20,15 @@ export async function flush(): Promise<void> {
 }
 
 export class FakeClock implements Clock {
-  t = 1_800_000_000_000
+  /** Monotonic time: sleepers and timers wake on it, as setTimeout does. */
+  t = 0
+  /** What the system clock adds to `t`: a resync can move it back. */
+  private wall = 1_800_000_000_000
   private sleepers: { at: number; resolve: () => void }[] = []
   private timers: { every: number; next: number; run: () => void; stopped: boolean }[] = []
 
-  now = () => this.t
+  now = () => this.wall + this.t
+  elapsed = () => this.t
   sleep = (ms: number) => new Promise<void>(resolve => this.sleepers.push({ at: this.t + Math.max(0, ms), resolve }))
   every = (ms: number, run: () => void) => {
     const timer = { every: ms, next: this.t + ms, run, stopped: false }
@@ -32,6 +36,11 @@ export class FakeClock implements Clock {
     return () => {
       timer.stopped = true
     }
+  }
+
+  /** Moves the system clock alone, as a resync does. */
+  setWall(byMs: number): void {
+    this.wall += byMs
   }
 
   /** Moves the clock `ms` forward, waking each sleeper and timer at its own time, in order. */

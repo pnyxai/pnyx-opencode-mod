@@ -455,6 +455,22 @@ describe('what each mode does with a recommendation', () => {
     expect(fake.last()).toBe('Recommends Haiku')
   })
 
+  test("a request's time is measured on a clock the system time cannot move back", async () => {
+    const fake = await started(withMode('switch'))
+    fake.routes.relay = { ...recommends(TAG.haiku), delayMs: 700 }
+    fake.core.step('ses_main', true)
+    const resolved = fake.core.resolve({
+      sessionID: 'ses_main',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+    })
+    await fake.clock.advance(300)
+    fake.clock.setWall(-5_000)
+    await fake.clock.advance(SEEN_MS)
+    await resolved
+    expect(fake.notices()).toEqual(['⇄ Switched Opus → Haiku · 0.7 s'])
+  })
+
   test('switch moves the request inside its provider, with a notice', async () => {
     const fake = await started(withMode('switch'))
     fake.routes.relay = recommends(TAG.haiku)

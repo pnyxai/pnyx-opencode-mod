@@ -29,6 +29,9 @@ proxy, running PNYX models, and OpenCode Desktop's GUI.
   model provider itself, with the user's own credentials, so PNYX never sees them.
 - **PNYX is called through its relay in sidecar mode.** The plugin declares the mapped
   models as local suppliers; PNYX picks one, records a trace, and runs no model.
+- **How long PNYX took is measured on a clock that only goes forward** (`performance.now()`,
+  `Clock.elapsed`). The system clock can move back mid-request: a WSL2 session showed
+  "· -2.0 s" in the band. Times that go to PNYX or to the TUI process stay on `Date.now()`.
 - **The token comes from `opencode auth login pnyx`.** The plugin registers an integration
   `pnyx` (`ctx.integration.transform`) with two methods, a key and the env var
   `PNYX_TOKEN`, and reads `ctx.integration.connection.active('pnyx')` then `.resolve()` on

@@ -158,6 +158,22 @@ describe('a profile with no remote model: PNYX recommends a local one', () => {
     expect(fake.core.inspect('ses_main').session.relays).toMatchObject({ recommended: 1, remote: 0 })
   })
 
+  test("a remote request's time is measured on a clock the system time cannot move back", async () => {
+    const fake = await started({ ...REMOTE, routes: { relay: { ...recommends(TAG.haiku), delayMs: 700 } } })
+    fake.core.step('ses_main', true)
+    const resolved = await fake.core.resolve({
+      sessionID: 'ses_main',
+      kind: 'primary',
+      model: { providerID: 'anthropic', id: 'claude-opus-5-5' },
+    })
+    const response = fake.core.request(anthropicRequest('ses_main', resolved.id))
+    await fake.clock.advance(300)
+    fake.clock.setWall(-5_000)
+    await fake.clock.advance(400)
+    await response
+    expect(fake.notices()).toEqual(['⇄ Switched Opus 5.5 → Haiku 5.5 from the next request · 0.7 s'])
+  })
+
   test("in Switch mode the pick holds from the prompt's next request, then the next prompt starts over", async () => {
     const fake = await started({ ...REMOTE, routes: { relay: recommends(TAG.haiku) } })
     const first = await requestOn(fake)
