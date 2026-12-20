@@ -479,6 +479,12 @@ any answer or error before it is read.
 
 ## 7. Known limits
 
+- **An install from a branch follows it at each service start.** With
+  `github:pnyxai/pnyx-opencode-mod#next`, OpenCode 2.6.4 fetched the branch again when its
+  service started (rc.2 became rc.3 with no command), and `opencode plugin update` then
+  found nothing. So a user on `#next` cannot stay on one candidate; whether `plugin update`
+  ever moves a branch by itself was not checked.
+
 - **Traces name the mapped PNYX model**, not the local model that ran.
 - **A name match needs PNYX's catalogue.** While `/insights/models` fails, only the models
   saved in the map are declared, not those that follow their name or the `models` option

@@ -113,7 +113,9 @@ opencode plugin add github:pnyxai/pnyx-opencode-mod#stable
 
 Until 0.1.0 is final there is only a release candidate, on `next`: add
 `github:pnyxai/pnyx-opencode-mod#next` instead. Later, `#next` is also where candidates come
-before they are final. `opencode plugin update` brings a newer release of that branch.
+before they are final. OpenCode fetches the branch again each time its background service
+starts, so `opencode service stop` brings the newest release of that branch at the next
+start, and `opencode plugin list` shows the commit in use (seen with OpenCode 2.6.4).
 
 Then give OpenCode your token, once. Paste it when asked:
 
