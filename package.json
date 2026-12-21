@@ -1,6 +1,6 @@
 {
   "name": "pnyx-opencode-mod",
-  "version": "0.1.0-rc.3",
+  "version": "0.1.0-rc.4",
   "description": "PNYX recommends a model for each request and keeps a trace",
   "type": "module",
   "license": "Apache-2.0",
