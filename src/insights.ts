@@ -1,4 +1,4 @@
-import type { Check, Failure, Model } from './types'
+import type { Check, Failure, Model, RouterModel } from './types'
 import { headerOf, parse, printable, retryAfterMs, send } from './http'
 import type { Connection, Http } from './http'
 
@@ -48,6 +48,29 @@ export async function fetchModels(http: Http, connection: Connection): Promise<M
   const balance = headerOf(answer.headers, 'pnyx-budget-total-usd')
 
   return { check: { kind: 'ok' }, models, balance: balance ?? null }
+}
+
+/**
+ * The models PNYX routes for the token, which PNYX neither charges for nor traces; why not, when
+ * it did not answer them.
+ */
+export async function fetchRouterModels(
+  http: Http,
+  connection: Connection,
+): Promise<{ models: RouterModel[] } | { error: string }> {
+  const answer = await get(http, connection, '/relay/text-generation/v1/models')
+
+  if ('failure' in answer) return { error: 'reason' in answer.failure ? answer.failure.reason : answer.failure.kind }
+  const data = (answer.body as { data?: unknown } | null)?.data
+  if (!Array.isArray(data)) return { error: 'unexpected answer' }
+
+  const models = data
+    .filter((one): one is { id: string; max_model_len?: unknown } => typeof one?.id === 'string' && one.id !== '')
+    .map(({ id, max_model_len }) => ({
+      id,
+      maxModelLen: typeof max_model_len === 'number' && max_model_len > 0 ? max_model_len : null,
+    }))
+  return { models }
 }
 
 /** Null while PNYX's `/healthz` answers 200, else why not. Sent with no token. */

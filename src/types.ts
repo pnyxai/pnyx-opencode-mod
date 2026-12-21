@@ -5,6 +5,9 @@ export type Model = {
   live: boolean
 }
 
+/** A model PNYX routes for the token, from `/relay/text-generation/v1/models`; `maxModelLen` is null when PNYX does not know it. */
+export type RouterModel = { id: string; maxModelLen: number | null }
+
 /** What the mod does when PNYX recommends another model. */
 export type Behavior = 'observe' | 'ask' | 'switch'
 
@@ -71,8 +74,12 @@ export type Shared = {
 export type SessionState = {
   /** `/pnyx off` for this session, or `/pnyx off project` for the project it runs in. */
   off: 'session' | 'project' | null
-  /** What this session's main requests cost at OpenCode's prices, how many ran on each model, by its name, and how many a remote model answered. */
-  spend: { cost: number; requests: Record<string, number>; remote: number }
+  /**
+   * What this session's main requests cost at OpenCode's prices, how many ran on each model, by
+   * its name, how many a remote model answered, and how many went to PNYX's own models (`routed`),
+   * at PNYX's charge.
+   */
+  spend: { cost: number; requests: Record<string, number>; remote: number; routed: number }
   /** Why PNYX refused every relay of this session, if it did. */
   stopped: string | null
   /** The stop is one that `/pnyx` cannot see fixed: a charge, or the profile. */

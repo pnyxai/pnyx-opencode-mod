@@ -928,7 +928,10 @@ describe('setup', () => {
     expect(fake.stored.url).toBeUndefined()
     expect(await fake.core.setUrl('http://localhost:8080/')).toBeNull()
     expect(fake.stored.url).toBe('http://localhost:8080')
-    expect(fake.received.at(-1)!.path).toBe('/insights/models?service=text-generation')
+    expect(fake.received.slice(-2).map(one => one.path)).toEqual([
+      '/insights/models?service=text-generation',
+      '/relay/text-generation/v1/models',
+    ])
   })
 
   test('a URL in the plugin options is the default until /pnyx setup sets one', async () => {

@@ -113,7 +113,7 @@ describe('a profile with a remote model: PNYX runs it and answers', () => {
     await requestOn(fake)
     await fake.core.stepEnded('msg_1', TOKENS, fake.clock.now() + 500, true)
     const { session, shared } = fake.core.inspect('ses_main')
-    expect(session.spend).toEqual({ cost: 0.004, requests: {}, remote: 1 })
+    expect(session.spend).toEqual({ cost: 0.004, requests: {}, remote: 1, routed: 0 })
     expect(session.relays).toMatchObject({ remote: 1, recommended: 0 })
     expect(shared.balance).toBe('24.95')
     expect(fake.usages()).toEqual([])
@@ -131,7 +131,7 @@ describe('a profile with a remote model: PNYX runs it and answers', () => {
     fake.core.stepStarted('ses_main', 'msg_1', { providerID: 'anthropic', id: 'claude-opus-5-5' }, fake.clock.now())
     await fake.core.request(anthropicRequest())
     await fake.core.stepEnded('msg_1', TOKENS, fake.clock.now() + 500, true)
-    expect(fake.core.inspect('ses_main').session.spend).toEqual({ cost: 0.004, requests: {}, remote: 1 })
+    expect(fake.core.inspect('ses_main').session.spend).toEqual({ cost: 0.004, requests: {}, remote: 1, routed: 0 })
     expect(fake.usages()).toEqual([])
   })
 

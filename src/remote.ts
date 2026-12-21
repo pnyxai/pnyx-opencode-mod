@@ -62,7 +62,8 @@ export type RemoteRequest = {
 
 const scrub = (text: string, token: string) => (token ? text.replaceAll(token, '[token]') : text)
 
-const numberOf = (value: string | undefined) => {
+/** A header's number, or null when it has none. */
+export const numberOf = (value: string | undefined) => {
   if (value === undefined) return null
   const number = Number(value)
   return Number.isFinite(number) ? number : null

@@ -16,7 +16,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import { recommends, startGateway } from '../test/gateway-stub'
+import { recommends, routedAnswer, startGateway } from '../test/gateway-stub'
 
 const ROOT = resolve(import.meta.dir, '..')
 const WORK = join(ROOT, '.e2e')
@@ -220,6 +220,48 @@ try {
     await rpc('command', { sessionID: retrySession?.headers['x-claude-code-session-id'] ?? '', args: '' })
   ).text as string
   check('/pnyx says it went back', /Last: .*Haiku.* failed \(rate limit\) · back to .*Opus/.test(retryStatus))
+
+  const listed = await opencode('models')
+  check(
+    "PNYX's own models are OpenCode models, read with the token",
+    listed.includes('pnyx/PNYX/router') && listed.includes('pnyx/PNYX/pocket_network'),
+  )
+  const messagesBefore = gateway.received.filter(one => one.path === '/relay/text-generation/v1/messages').length
+  gateway.routes.relay = routedAnswer()
+  const routedRun = await opencode(
+    'run',
+    '--auto',
+    '--format',
+    'json',
+    '--model',
+    'pnyx/PNYX/router',
+    'What colour is the sky?',
+  )
+  await Bun.sleep(1000)
+  check('the PNYX/router answer came from PNYX', routedRun.includes('fake answer from PNYX/router'))
+  const routed = gateway.received.filter(one => one.path === '/relay/text-generation/v1/chat/completions')
+  check(
+    'every PNYX/router request went to PNYX with the token from opencode auth',
+    routed.length > 0 &&
+      routed.every(
+        one => one.headers['authorization'] === `Bearer ${PNYX_TOKEN}` && JSON.parse(one.body).model === 'PNYX/router',
+      ),
+  )
+  check(
+    'a PNYX/router request is not relayed for a recommendation',
+    gateway.received.filter(one => one.path === '/relay/text-generation/v1/messages').length === messagesBefore,
+  )
+  const routedSession = /"sessionID":"(ses_[^"]+)"/.exec(routedRun)?.[1] ?? ''
+  const routedStatus = (await rpc('command', { sessionID: routedSession, args: '' })).text as string
+  check('/pnyx says what PNYX ran and charged', /Last: PNYX ran gpt-x · \$0\.0021/.test(routedStatus))
+  console.log(routedStatus)
+
+  gateway.routes.relay = { status: 402, body: { message: 'no budget' } }
+  const refusedRun = await opencode('run', '--auto', '--format', 'json', '--model', 'pnyx/PNYX/router', 'And at night?')
+  await Bun.sleep(1000)
+  const refusedSession = /"sessionID":"(ses_[^"]+)"/.exec(refusedRun)?.[1] ?? ''
+  const refusedStatus = (await rpc('command', { sessionID: refusedSession, args: '' })).text as string
+  check('/pnyx says PNYX refused a PNYX/router request', /Last: PNYX refused it \(HTTP 402\)/.test(refusedStatus))
 } finally {
   await opencode('service', 'stop')
   anthropic.kill()

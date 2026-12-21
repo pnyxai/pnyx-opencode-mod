@@ -21,6 +21,9 @@ First public release, ported from the PNYX mod for Claude Code. Needs OpenCode 2
   PNYX as OpenCode built it. When the routing profile has a remote model and PNYX picks
   it, PNYX runs it and its answer goes to the chat with no local call, tool calls
   included. Otherwise the request goes on to its provider.
+- PNYX's own models (`PNYX/router` and whatever the routing profile offers) under a PNYX
+  provider in `/models`, set up by `opencode auth login pnyx` alone: PNYX routes, runs and
+  charges them, and the band shows what ran and its charge.
 - A band above the TUI's prompt with the version, status, mode, model, balance, what the
   session spent at OpenCode's cost, and the last decision.
 - The token is given once with `opencode auth login pnyx` and kept by OpenCode; a token

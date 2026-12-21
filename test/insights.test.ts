@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test'
 
 import { fetchHttp, printable, send } from '../src/http'
 import type { Http } from '../src/http'
-import { checkHealth, fetchBalance, fetchModels } from '../src/insights'
+import { checkHealth, fetchBalance, fetchModels, fetchRouterModels } from '../src/insights'
 import { MODELS } from './fixtures'
 import { startGateway } from './gateway-stub'
 import type { Gateway } from './gateway-stub'
@@ -84,3 +84,37 @@ test('text from PNYX is drawn as plain words: no escapes, one line, cut at 120',
   expect(printable('x'.repeat(200))).toHaveLength(120)
   expect(printable('x'.repeat(200)).endsWith('…')).toBe(true)
 })
+
+test('the models PNYX routes are read from its OpenAI list, with a length only when PNYX knows it', async () => {
+  gateway.routes.routerModels = {
+    status: 200,
+    body: {
+      object: 'list',
+      data: [
+        { id: 'PNYX/router', max_model_len: null },
+        { id: 'PNYX/pocket_network', max_model_len: 131072 },
+        { id: '', max_model_len: 1 },
+        { max_model_len: 2 },
+      ],
+    },
+  }
+  expect(await fetchRouterModels(fetchHttp, connection())).toEqual({
+    models: [
+      { id: 'PNYX/router', maxModelLen: null },
+      { id: 'PNYX/pocket_network', maxModelLen: 131072 },
+    ],
+  })
+  expect(gateway.received.at(-1)!.path).toBe('/relay/text-generation/v1/models')
+  expect(gateway.received.at(-1)!.headers['authorization']).toBe(`Bearer ${TOKEN}`)
+})
+
+for (const [reply, error] of [
+  [{ status: 401, body: { message: 'token expired' } }, 'token expired'],
+  [{ status: 500 }, 'HTTP 500'],
+  [{ status: 200, body: { object: 'list' } }, 'unexpected answer'],
+] as const) {
+  test(`a models list answered ${reply.status} gives why: ${error}`, async () => {
+    gateway.routes.routerModels = reply
+    expect(await fetchRouterModels(fetchHttp, connection())).toEqual({ error })
+  })
+}

@@ -1,13 +1,13 @@
-import { Plugin } from '@opencode/plugin'
+import { Model, Plugin } from '@opencode/plugin'
 
 import pkg from '../package.json' with { type: 'json' }
-import { createCore } from './core'
+import { createCore, PROVIDER_ID } from './core'
 import type { Clock, Emitted, Host } from './core'
 import { fetchHttp } from './http'
 import type { LocalModel, ModelOption, Prices } from './map'
 import { Pnyx } from './rpc'
 import type { Stored, Tokens } from './trace'
-import type { ModelMap } from './types'
+import type { ModelMap, RouterModel } from './types'
 
 const STEP_EVENTS = [
   'session.created',
@@ -63,6 +63,43 @@ function modelsOf(options: Readonly<Record<string, unknown>>): Record<string, Mo
   )
 }
 
+/**
+ * PNYX as an OpenCode provider: the models PNYX routes for the token, sent to PNYX with the token
+ * `opencode auth login pnyx` stored (`integrationID`). A provider of that id in the user's config
+ * is theirs: it is left as it is.
+ */
+async function offerProvider(ctx: Plugin.Context, log: (message: string) => void) {
+  let offered: { models: readonly RouterModel[]; url: string } = { models: [], url: '' }
+  let isTheirs = false
+  await ctx.provider.transform(editor => {
+    isTheirs = editor.get(PROVIDER_ID) !== undefined
+    if (isTheirs || offered.models.length === 0) return
+    editor.add({
+      info: {
+        id: PROVIDER_ID as never,
+        name: 'PNYX',
+        integrationID: INTEGRATION as never,
+        activation: 'enabled',
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { baseURL: `${offered.url}/relay/text-generation/v1` },
+      },
+      models: offered.models.map(({ id, maxModelLen }) => {
+        const model = Model.Info.default(PROVIDER_ID as never, id as never)
+        // Text only: which routed models take images is PNYX's to know, not OpenCode's.
+        const capabilities = { ...model.capabilities, input: ['text'] }
+        return { ...model, capabilities, limit: maxModelLen ? { ...model.limit, context: maxModelLen } : model.limit }
+      }),
+    })
+  })
+  return (models: RouterModel[], url: string) => {
+    offered = { models, url }
+    void ctx.provider.reload().then(
+      () => isTheirs && log(`a provider "${PROVIDER_ID}" in the config is kept: PNYX's own models are not added`),
+      error => log(`PNYX's models not offered: ${error}`),
+    )
+  }
+}
+
 /** OpenCode's base prices for a model: those with no context tier, as opposed to a price for long contexts. */
 function pricesOf(
   cost: readonly { tier?: unknown; input: number; output: number; cache: { read: number } }[] | undefined,
@@ -75,6 +112,8 @@ export default Plugin.define({
   id: 'pnyx',
   async setup(ctx) {
     let emit: (event: Emitted) => void = () => {}
+    const log = (message: string) => console.error(`[pnyx] ${message}`)
+    const routerModels = await offerProvider(ctx, log)
     const host: Host = {
       http: fetchHttp,
       clock: realClock,
@@ -94,10 +133,11 @@ export default Plugin.define({
       },
       project: ctx.location.project.directory,
       emit: event => emit(event),
-      log: message => console.error(`[pnyx] ${message}`),
+      log,
       versions: { plugin: pkg.version, opencode: ctx.app.version },
       fetch: (url, init) => fetch(url, init),
       token: () => tokenOf(ctx),
+      routerModels,
       locals: async () =>
         (await ctx.model.list()).data
           .filter(model => model.enabled)
@@ -155,6 +195,23 @@ export default Plugin.define({
       const model = await core.resolve({ sessionID: event.sessionID, kind: event.kind, model: event.model })
       if (model.id !== event.model.id) event.model = { ...event.model, id: model.id as never }
     })
+
+    // A request to one of PNYX's own models: what PNYX ran and charged.
+    await ctx.session.hook(
+      'http.response',
+      event =>
+        // Not awaited: the answer streams to OpenCode while the band catches up.
+        void core
+          .routed({
+            sessionID: event.sessionID,
+            kind: event.kind,
+            model: event.model,
+            status: event.response.status,
+            headers: Object.fromEntries(event.response.headers),
+          })
+          .catch(error => host.log(`routed answer not read: ${error}`)),
+      { providerID: PROVIDER_ID },
+    )
 
     // Remote mode: OpenCode's request goes to PNYX first; a remote answer stands in for the provider's.
     if (remote) {

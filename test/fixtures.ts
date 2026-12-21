@@ -21,3 +21,18 @@ export const MODELS: Model[] = [
   model('google/gemini-3.1-flash-lite-preview', 'gemini-3.1-flash-lite-preview', 1048576, false),
   model('google/gemini-3.1-pro-preview', 'gemini-3.1-pro-preview', 1048576, false),
 ]
+
+/** PNYX's `/relay/text-generation/v1/models` for a routing profile, as it answered on 2026-12-21. */
+export const ROUTER_MODELS = {
+  object: 'list',
+  data: [
+    { id: 'PNYX/router', object: 'model', created: 1797638400, owned_by: 'PNYX', max_model_len: null },
+    {
+      id: 'PNYX/pocket_network',
+      object: 'model',
+      created: 1797638400,
+      owned_by: 'Pocket Network by PNYX',
+      max_model_len: 131072,
+    },
+  ],
+}

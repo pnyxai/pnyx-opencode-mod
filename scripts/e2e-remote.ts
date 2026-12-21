@@ -140,7 +140,10 @@ async function scenario(
             .map(line => JSON.parse(line))
         : []
     const requests = [...logOf(anthropicLog), ...logOf(geminiLog)]
-    const relays = gateway.received.filter(one => one.path.startsWith('/relay/text-generation/'))
+    // POSTs only: the GET of PNYX's own models (`/v1/models`) is no relay.
+    const relays = gateway.received.filter(
+      one => one.method === 'POST' && one.path.startsWith('/relay/text-generation/'),
+    )
     const sessionID = relays[0]?.headers['x-claude-code-session-id'] ?? ''
     const status = sessionID ? ((await rpc('command', { sessionID, args: '' })).text as string) : ''
     return { answer, agent: requests.filter(one => one.tools?.length > 0), relays, gateway, status }
@@ -236,7 +239,9 @@ try {
     check('4. the Gemini request reached Google', run.agent[0]?.model === 'gemini-3.1-pro-preview')
     check(
       '4. nothing of it went to PNYX',
-      !run.gateway.received.some(one => one.path.startsWith('/relay/') || one.path.includes('/update-usage')),
+      !run.gateway.received.some(
+        one => (one.method === 'POST' && one.path.startsWith('/relay/')) || one.path.includes('/update-usage'),
+      ),
     )
     check('4. the Google key never went to PNYX', noSecretsSent(run.gateway))
   }

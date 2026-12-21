@@ -9,7 +9,8 @@ import type { Http } from '../src/http'
 import type { LocalModel, ModelOption } from '../src/map'
 import type { Fetch } from '../src/remote'
 import type { Stored } from '../src/trace'
-import { DEFAULT_ROUTES } from './gateway-stub'
+import type { RouterModel } from '../src/types'
+import { DEFAULT_ROUTES, routeOf } from './gateway-stub'
 import type { Received, Reply, Routes } from './gateway-stub'
 
 export const TOKEN = 'fake-token-for-tests-123'
@@ -99,16 +100,9 @@ export function fakeOpenCode(world: World = {}) {
   const stored: Record<string, unknown> = structuredClone(world.stored ?? {})
   const emitted: Emitted[] = []
   const logs: string[] = []
+  /** Each list of PNYX's own models the core gave OpenCode, in order. */
+  const offered: RouterModel[][] = []
   const sessions: Record<string, Session> = { ses_main: {}, ...world.sessions }
-
-  const routeOf = (path: string): keyof Routes | null => {
-    if (path.startsWith('/insights/models')) return 'models'
-    if (path === '/healthz') return 'healthz'
-    if (/^\/relay\/text-generation\/v1\/(messages|chat\/completions|responses)$/.test(path)) return 'relay'
-    if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'
-    if (path === '/consumption/budget') return 'budget'
-    return null
-  }
 
   const http: Http = async (url, { method, headers, body }) => {
     const { pathname, search } = new URL(url)
@@ -181,6 +175,7 @@ export function fakeOpenCode(world: World = {}) {
     emit: event => void emitted.push(event),
     log: message => void logs.push(message),
     versions: { plugin: '9.9.9', opencode: '2.6.4' },
+    routerModels: models => void offered.push(models),
   }
 
   const core = createCore(host, { url: world.url, remote: world.remote, models: world.models })
@@ -193,8 +188,10 @@ export function fakeOpenCode(world: World = {}) {
     stored,
     emitted,
     logs,
+    offered,
     sessions,
-    relays: () => received.filter(one => one.path.startsWith('/relay/text-generation/')),
+    relays: () =>
+      received.filter(one => one.path.startsWith('/relay/text-generation/') && !one.path.endsWith('/v1/models')),
     usages: () => received.filter(one => one.path.endsWith('/update-usage')),
     asks: () => emitted.filter((one): one is Extract<Emitted, { type: 'ask' }> => one.type === 'ask'),
     notices: () => emitted.filter(one => one.type === 'notice').map(one => (one as { text: string }).text),

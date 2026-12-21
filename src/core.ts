@@ -1,11 +1,23 @@
-import type { Behavior, Change, Check, MappedModel, ModelMap, Outcome, Relays, SessionState, Shared } from './types'
+import type {
+  Behavior,
+  Change,
+  Check,
+  MappedModel,
+  ModelMap,
+  Outcome,
+  Relays,
+  RouterModel,
+  SessionState,
+  Shared,
+} from './types'
+import { headerOf, printable } from './http'
 import type { Connection, Http } from './http'
-import { checkHealth, fetchBalance, fetchModels } from './insights'
+import { checkHealth, fetchBalance, fetchModels, fetchRouterModels } from './insights'
 import { byChoice, candidatesOf, changeKey, findChanges, keyOf, localRows, proposeMap, rowOfTag } from './map'
 import type { LocalModel, ModelOption, Row, Source } from './map'
 import { relay, reportUsage } from './trace'
 import type { Relayed, Stored, Tokens } from './trace'
-import { askRemote, bodyOf, formatPathOf, forOpenCode } from './remote'
+import { askRemote, bodyOf, formatPathOf, forOpenCode, numberOf } from './remote'
 import type { Fetch } from './remote'
 
 export const HEALTH_EVERY_MS = 60_000
@@ -24,6 +36,8 @@ export const DEFAULT_URL = 'https://gateway.pnyxai.com'
 const DEFAULT_BEHAVIOR: Behavior = 'ask'
 /** Where the API key is set: OpenCode keeps it, and the plugin reads it on each call. */
 export const SET_TOKEN = 'opencode auth login pnyx'
+/** The OpenCode provider of the models PNYX routes, which uses the same token. */
+export const PROVIDER_ID = 'pnyx'
 const NO_TRACES = 'No traces will be recorded'
 /** PNYX's portal, where a user signs in to see the token and the balance */
 export const PORTAL = 'https://app.pnyxai.com'
@@ -76,6 +90,11 @@ export type Host = {
   token: () => Promise<string>
   /** Remote mode: a fetch whose answer can stream. */
   fetch?: Fetch
+  /**
+   * Offers OpenCode the models PNYX routes for the token now, as `pnyx/<model>`, at `url`, the
+   * PNYX URL in use; none without a token.
+   */
+  routerModels: (models: RouterModel[], url: string) => void
 }
 
 /** One model request as OpenCode is about to send it, from the `http.request` hook. */
@@ -260,7 +279,7 @@ export function spentOf({ cost, requests, remote }: SessionState['spend']): stri
 
 const newSession = (): SessionState => ({
   off: null,
-  spend: { cost: 0, requests: {}, remote: 0 },
+  spend: { cost: 0, requests: {}, remote: 0, routed: 0 },
   stopped: null,
   isStopFinal: false,
   isTokenStop: false,
@@ -329,7 +348,8 @@ export function createCore(host: Host, configured: Configured = {}) {
   /** OpenCode's models; when it fails to list them, the last list read. */
   async function readLocals(): Promise<readonly LocalModel[]> {
     try {
-      locals = await host.locals()
+      // PNYX's own models are PNYX's to route: they stand for no PNYX model.
+      locals = (await host.locals()).filter(one => one.providerID !== PROVIDER_ID)
     } catch (error) {
       host.log(`OpenCode's model list failed, the last one stays: ${(error as Error).message}`)
     }
@@ -381,6 +401,7 @@ export function createCore(host: Host, configured: Configured = {}) {
     if (!connection.token) {
       shared.check = { kind: 'no-token' }
       shared.models = []
+      offerRouterModels([])
       return changed()
     }
 
@@ -389,7 +410,12 @@ export function createCore(host: Host, configured: Configured = {}) {
     // A models read that PNYX answered means the token may call again.
     if (check.kind === 'ok') shared.limitedUntil = null
     if (check.kind === 'rate-limited') limit(check.ms)
+    // A refused token cannot call PNYX's own models either.
+    if (check.kind === 'invalid-token') offerRouterModels([])
     if (check.kind === 'ok') {
+      const routed = await fetchRouterModels(host.http, connection)
+      if ('models' in routed) offerRouterModels(routed.models)
+      else host.log(`PNYX/router models not read, the last ones stay: ${routed.error}`)
       if (saved) await noticeChanges(findChanges(saved, models))
       else {
         offering = true
@@ -397,6 +423,16 @@ export function createCore(host: Host, configured: Configured = {}) {
       }
     }
     changed()
+  }
+
+  let offeredRouterModels: string | null = null
+
+  /** Offers OpenCode PNYX's own models, when they changed. */
+  function offerRouterModels(models: RouterModel[]): void {
+    const offered = JSON.stringify([connection.url, models])
+    if (offered === offeredRouterModels) return
+    offeredRouterModels = offered
+    host.routerModels(models, connection.url)
   }
 
   async function noticeChanges(changes: Change[]): Promise<void> {
@@ -666,7 +702,8 @@ export function createCore(host: Host, configured: Configured = {}) {
    */
   async function resolve({ sessionID, kind, model }: Resolve): Promise<ModelRef> {
     // Titles, compactions and `generate` are OpenCode's own requests, not the conversation's.
-    if (kind !== 'primary') return model
+    // A PNYX model's request is PNYX's to route.
+    if (kind !== 'primary' || model.providerID === PROVIDER_ID) return model
     await followToken(false)
     await meet(sessionID)
     const state = sessionOf(sessionID)
@@ -828,7 +865,10 @@ export function createCore(host: Host, configured: Configured = {}) {
     const { answer, token = connection.token } = await step.relayed
     // A remote answer was counted at its exact cost when it came, and PNYX keeps its own usage.
     if (answer.kind === 'remote') return changed(step.sessionID)
-    if (isDone && cost !== null && (await parentOf(step.sessionID)) === null) await addSpend(state, step.model, cost)
+    // PNYX's own models are counted at PNYX's charge, in `routed`.
+    const isRouted = step.model.providerID === PROVIDER_ID
+    if (isDone && cost !== null && !isRouted && (await parentOf(step.sessionID)) === null)
+      await addSpend(state, step.model, cost)
 
     if (answer.kind !== 'recommended') return
     const error = await reportUsage(host.http, { ...connection, token }, answer.traceId, {
@@ -839,6 +879,46 @@ export function createCore(host: Host, configured: Configured = {}) {
     if (typeof error === 'object' && error) limit(error.retryMs)
     else if (error) await count(state, 'failed', `usage update: ${error}`)
     changed(step.sessionID)
+  }
+
+  /**
+   * `http.response` of a request to a PNYX model: what PNYX ran and charged, from its headers.
+   * Every request counts in the spend, a title too: PNYX charges for it. Only the
+   * conversation's own requests show on the band, a refused one too.
+   */
+  async function routed({
+    sessionID,
+    kind,
+    model,
+    status,
+    headers,
+  }: {
+    sessionID: string
+    kind: string
+    model: ModelRef
+    status: number
+    headers: Readonly<Record<string, string>>
+  }): Promise<void> {
+    const balance = headerOf(headers, 'pnyx-budget-total-usd')
+    if (balance) shared.balance = balance
+    if (status < 200 || status >= 300) {
+      if (status === 401) shared.check = { kind: 'invalid-token', reason: 'invalid token' }
+      if (status === 402) shared.check = { kind: 'no-balance', reason: 'no budget' }
+      if (kind !== 'primary') return changed()
+      return decided(sessionID, { text: `PNYX refused it (HTTP ${status})`, seconds: null })
+    }
+    const cost = numberOf(headerOf(headers, 'pnyx-cost-usd') ?? headerOf(headers, 'request-cost-usd'))
+    const state = sessionOf(sessionID)
+    if (cost !== null && (await parentOf(sessionID)) === null) {
+      await addSpend(state, model, cost)
+      state.spend = { ...state.spend, routed: state.spend.routed + 1 }
+    }
+    if (kind !== 'primary') return changed(sessionID)
+    const supplier = headerOf(headers, 'pnyx-trace-supplier')
+    const ran = supplier ? printable(supplier).replace(/^external_/, '') : 'a model'
+    // Four decimals, as the balance: one request often costs under a cent.
+    const charged = cost === null ? '' : ` · $${cost.toFixed(4)}`
+    decided(sessionID, { text: `PNYX ran ${ran}${charged}`, seconds: null })
   }
 
   /** Adds one main request to the session's spend, at what OpenCode says it cost, under its model's name. */
@@ -899,7 +979,7 @@ export function createCore(host: Host, configured: Configured = {}) {
    * request go on to its provider.
    */
   async function request({ sessionID, kind, model, url, body }: Outgoing): Promise<Response | null> {
-    if (!shared.remote || kind !== 'primary') return null
+    if (!shared.remote || kind !== 'primary' || model.providerID === PROVIDER_ID) return null
     await followToken(false)
     await meet(sessionID)
     const state = sessionOf(sessionID)
@@ -1067,7 +1147,13 @@ export function createCore(host: Host, configured: Configured = {}) {
           ]
         : []),
       ...(spent
-        ? [`Spent: ${spent} (${shared.remote ? "OpenCode's cost, remote at its charge" : "OpenCode's cost"})`]
+        ? [
+            `Spent: ${spent} (${[
+              "OpenCode's cost",
+              ...(shared.remote ? ['remote at its charge'] : []),
+              ...(state.spend.routed ? ["PNYX's models at PNYX's charge"] : []),
+            ].join(', ')})`,
+          ]
         : []),
       ...(state.relays.lastError ? [`Last error: ${state.relays.lastError}`] : []),
       '/pnyx setup · /pnyx models · /pnyx balance',
@@ -1228,6 +1314,7 @@ export function createCore(host: Host, configured: Configured = {}) {
     stop: () => stopTimers.forEach(stop => stop()),
     resolve,
     request,
+    routed,
     step,
     stepStarted,
     retry,

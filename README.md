@@ -50,6 +50,10 @@
   profile has a remote model that PNYX picks, PNYX runs it and its answer is what you
   see; that remote model's provider gets your request too. See
   [Remote models](#remote-models).
+- **A PNYX model sends the whole request to PNYX, which runs it.** Picking
+  `pnyx/PNYX/router` (or another model under the PNYX provider) sends each request as
+  OpenCode built it, system prompt and tools included, to PNYX, and to the provider of the
+  model PNYX picks. See [PNYX models](#pnyx-models).
 - **Traces show the PNYX model your model is mapped to.** The request runs on your model,
   but the trace names the PNYX model that stands for it, which is another model when the
   map pairs two different names, until PNYX can store the real one.
@@ -123,7 +127,8 @@ Then give OpenCode your token, once. Paste it when asked:
 opencode auth login pnyx
 ```
 
-No restart: the next prompt checks it with PNYX, and the ones after go through PNYX. `opencode auth logout pnyx` removes it. Instead,
+No restart: the next prompt checks it with PNYX, and the ones after go through PNYX. The
+same login adds [PNYX's own models](#pnyx-models) to `/models`. `opencode auth logout pnyx` removes it. Instead,
 `PNYX_TOKEN` in the environment where OpenCode starts also works; a token from
 `opencode auth login` wins over it.
 
@@ -180,6 +185,22 @@ a request in any other format goes straight to its provider.
 **Which local models PNYX sees.** The same as without remote mode: your models, each under
 the PNYX model the map gives it, at the prices in [Prices](#prices-pnyx-sees). Without an
 accepted map, the models with a PNYX model of the same name.
+
+## PNYX models
+
+With a token, the plugin also adds PNYX's own models to OpenCode, under the provider PNYX:
+`pnyx/PNYX/router` and whatever else your routing profile offers. Nothing goes in
+`opencode.json`; they use the token from `opencode auth login pnyx`.
+
+Pick one in `/models` and PNYX does the routing itself: it chooses the model from your
+routing profile, runs it with a key kept in PNYX, and charges your balance. Your providers'
+keys are not used. The band shows `PNYX ran <model> · $<charge>`, and what the session
+spent adds PNYX's charge. The plugin does not ask PNYX for a recommendation on these
+requests, since PNYX already chose.
+
+Two things to know, seen with OpenCode 2.6.4: OpenCode titles a new session with the same
+model, so the first prompt makes two charged requests; and PNYX does not say how long a
+context `PNYX/router` takes, so OpenCode assumes 200000 tokens. Only text goes in.
 
 ## Features
 

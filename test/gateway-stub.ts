@@ -3,7 +3,7 @@
  * mod calls, as PNYX answered on 2026-12-17 and 2026-12-18 (`fixtures.ts`), keeps what it
  * received, and can be told to answer otherwise. It never forwards anything.
  */
-import { MODELS } from './fixtures'
+import { MODELS, ROUTER_MODELS } from './fixtures'
 
 /** `then`: the route's answer from the next request on, once this one was given. */
 export type Reply = {
@@ -18,6 +18,7 @@ export type Received = { method: string; path: string; headers: Record<string, s
 
 export type Routes = {
   models: Reply
+  routerModels: Reply
   healthz: Reply
   relay: Reply
   traces: Reply
@@ -106,8 +107,42 @@ export function remoteAnswer({
   }
 }
 
+/** One chunk of the OpenAI Chat Completions stream. */
+const chunk = (data: Record<string, unknown>) =>
+  `data: ${JSON.stringify({ id: 'chatcmpl-routed', object: 'chat.completion.chunk', created: 1, model: 'PNYX/router', ...data })}\n\n`
+
+/**
+ * PNYX's answer to a request for one of its own models (`PNYX/router`), in the OpenAI Chat
+ * Completions stream OpenCode asked for, with what PNYX ran and charged in the headers.
+ */
+export function routedAnswer({
+  text = 'fake answer from PNYX/router',
+  supplier = 'external_gpt-x',
+  cost = '0.0021',
+} = {}): Reply {
+  return {
+    status: 200,
+    body: [
+      chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] }),
+      chunk({
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 30, completion_tokens: 9, total_tokens: 39 },
+      }),
+      'data: [DONE]\n\n',
+    ].join(''),
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Pnyx-Trace-Router': 'trace-routed',
+      'Pnyx-Trace-Supplier': supplier,
+      'Pnyx-Cost-Usd': cost,
+      'Pnyx-Budget-Total-Usd': '24.94',
+    },
+  }
+}
+
 export const DEFAULT_ROUTES: Routes = {
   models: { status: 200, body: MODELS, headers: { 'Pnyx-Budget-Total-Usd': '24.96' } },
+  routerModels: { status: 200, body: ROUTER_MODELS, headers: { 'Pnyx-Cost-Usd': '0' } },
   healthz: { status: 200, body: { status: 'ok' } },
   relay: recommends('deepseek-v4.1-flash'),
   traces: { status: 200, body: { ok: true } },
@@ -117,8 +152,10 @@ export const DEFAULT_ROUTES: Routes = {
   },
 }
 
-const routeOf = (path: string): keyof Routes | null => {
+/** Which route answers a path; the harness's fake OpenCode answers the same way. */
+export const routeOf = (path: string): keyof Routes | null => {
   if (path.startsWith('/insights/models')) return 'models'
+  if (path === '/relay/text-generation/v1/models') return 'routerModels'
   if (path === '/healthz') return 'healthz'
   if (/^\/relay\/text-generation\/v1\/(messages|chat\/completions|responses)$/.test(path)) return 'relay'
   if (/^\/traces\/[^/]+\/update-usage$/.test(path)) return 'traces'

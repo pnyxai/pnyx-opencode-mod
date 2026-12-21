@@ -417,6 +417,56 @@ session's model.
 **Order.** `session.step.started` may come before or after the hook; the relay is joined
 to the step either way (unit-tested both ways).
 
+### 3.12 PNYX's own models
+
+PNYX routes the token's requests itself when they ask for a model of its own, such as
+`PNYX/router`: PNYX picks the model from the routing profile, runs it and charges it. The
+plugin offers these models in OpenCode as a provider, so a user sets nothing in
+`opencode.json`: one `opencode auth login pnyx` gives both.
+
+**The models.** `GET /relay/text-generation/v1/models` with the token, an OpenAI model list
+with a `max_model_len` that is null when PNYX does not know it (**read**,
+`ModelsV1Handler` in the gateway's code; **run** on 2026-12-21: `PNYX/router` with a null
+length and `PNYX/pocket_network` at 131072, `Pnyx-Cost-Usd: 0`). PNYX does not trace this
+call: it answers before the trace is written (**read**). It is read after each start check
+that PNYX answered, so at load, after a login and after a URL is saved; an error keeps the
+last list. Without a token, or with one PNYX refuses (401), the list is empty (unit-tested).
+
+**The provider.** `ctx.provider.transform` adds provider `pnyx`, named PNYX, with
+`integrationID: "pnyx"`, package `@opencode/ai/providers/openai-compatible` and `baseURL`
+`<url>/relay/text-generation/v1`; each model is `Model.Info.default` with text input only
+and, when PNYX gave one, its length as the context. OpenCode sends the token stored by
+`opencode auth login pnyx` as `Authorization: Bearer` (**tested** in a real OpenCode 2.6.4
+with a fake token and the stub, and in `bun run e2e`). `@ai-sdk/openai-compatible`, the
+package of a hand-written provider, fails in 2.6.4 with "does not export
+model(modelID, settings)" (**tested**). When the list changes, `ctx.provider.reload()` runs
+the transform again with it (**tested**). With no model, nothing is added. A provider of the
+same id in the user's config is left as it is, and the plugin logs it (**not tested** in a
+real OpenCode).
+
+**A request to one of them.** It is not relayed for a recommendation, in any mode, and
+remote mode does not send it (unit-tested; `bun run e2e` checks no `/v1/messages` relay
+went out). The answer's headers say what ran and what it cost: `Pnyx-Trace-Router`,
+`Pnyx-Trace-Supplier` and `Request-Cost-Usd`, exposed as `Pnyx-Cost-Usd` (**read** in the
+gateway's code, lines that set them before the body streams). The plugin reads them in
+`ctx.session.hook("http.response", …, { providerID: "pnyx" })`, which runs for every
+request of that provider, titles included (**tested**). It does not call `/traces`, which
+charges for each read (**read**, `web_api/main.py`).
+
+- The band shows `PNYX ran <model> · $<charge>` for the conversation's own requests, with
+  `external_` taken off the supplier name.
+- An answer that is not 2xx shows `PNYX refused it (HTTP <status>)` and adds no spend; a 401
+  or a 402 also sets the check, as a relay's would. The hook runs for such an answer too
+  (**tested** in `bun run e2e` with a 402).
+- Every request adds PNYX's charge to the session's spend under the model's name, a title
+  too: OpenCode titles a new session with its model, so the first prompt on `PNYX/router`
+  makes two charged requests (**tested**, `kind: "title"`). A subagent's is not added, as for
+  other models. No `update-usage` is sent: PNYX records its own relay.
+- `/pnyx` says the spend counts PNYX's models at PNYX's charge.
+
+PNYX's own models are not local models: they are left out of the map and the setup
+(unit-tested).
+
 ## 4. PNYX endpoints
 
 All through `send()` in `http.ts`: `fetch`, `redirect: "manual"`, 10 s timeout,
@@ -426,6 +476,7 @@ any answer or error before it is read.
 | Call | Token | When |
 |---|---|---|
 | `GET /insights/models?service=text-generation` | yes | plugin load, each new top-level session, a URL saved, `/pnyx` after a refusal, `/pnyx setup defaults` |
+| `GET /relay/text-generation/v1/models` | yes | after each start check PNYX answered (3.12) |
 | `GET /healthz` | no | every 60 s |
 | `POST /relay/text-generation/v1/messages` | yes | each agent-loop request |
 | `POST /traces/{id}/update-usage` | yes | after each relayed request ends |
@@ -463,6 +514,9 @@ any answer or error before it is read.
   next request to Haiku 4.5, and a prompt on Gemini, whose format PNYX does not take, that
   goes to Google unchanged. It checks the provider key never reached the stub. Its token
   comes only from the `token` option, as `{file:…}`.
+- `bun run e2e` also lists `pnyx/PNYX/router` with `opencode models` and sends one prompt
+  to it: the stub answers in the OpenAI Chat Completions stream with what ran and its
+  charge, and `/pnyx` must show them (3.12).
 - The TUI was run by hand in `tmux` against the same setup.
 - CI (`.github/workflows/check.yml`) runs the unit tests, the typecheck and the format
   check on every push to `main` and every pull request; the end-to-end runs need the
@@ -478,6 +532,14 @@ any answer or error before it is read.
   service started (**tested**).
 
 ## 7. Known limits
+
+- **PNYX's own models: a length PNYX does not know** is OpenCode's default, 200000
+  tokens (`Model.Info.default`, **run**), and only text goes in. `PNYX/router` has no
+  length in the 2026-12-21 answer.
+- **PNYX's own models get the token only from OpenCode.** OpenCode sends the key of the
+  `pnyx` integration: `opencode auth login pnyx` (**tested**) or, by the integration's env
+  method, `PNYX_TOKEN` (**not tested**). A token from the plugin's `token` option does not
+  reach them.
 
 - **An install from a branch follows it at each service start.** With
   `github:pnyxai/pnyx-opencode-mod#next`, OpenCode 2.6.4 fetched the branch again when its
